@@ -1,0 +1,23 @@
+{
+  "ModId": "p5rpc.nodashblur",
+  "ModName": "Remove Screen Filters",
+  "ModAuthor": "Zelkin",
+  "ModVersion": "2.0.0",
+  "ModDescription": "Removes screen filters: the radial blur and washed-out colours of the sprint effect, the blur while the camera swings round (recentring), the slow bluish filter that fades in and out, and optionally the high security pulse in Palaces. The white speed lines and the camera's FOV change stay.",
+  "ModDll": "p5rpc.nodashblur.dll",
+  "ModIcon": "Preview.png",
+  "ModR2RManagedDll32": "x86/p5rpc.nodashblur.dll",
+  "ModR2RManagedDll64": "x64/p5rpc.nodashblur.dll",
+  "ModNativeDll32": "",
+  "ModNativeDll64": "",
+  "IsLibrary": false,
+  "ReleaseMetadataFileName": "p5rpc.nodashblur.ReleaseMetadata.json",
+  "PluginData": {},
+  "IsUniversalMod": false,
+  "ModDependencies": [],
+  "OptionalDependencies": [],
+  "SupportedAppId": [
+    "p5r.exe"
+  ],
+  "ProjectUrl": ""
+}

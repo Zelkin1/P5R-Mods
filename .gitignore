@@ -1,5 +1,6 @@
 bin/
 obj/
+build/
 dist/
 .vs/
 *.user
