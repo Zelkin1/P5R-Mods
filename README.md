@@ -10,7 +10,7 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 | [No Sprint Blur](mods/p5rpc.nodashblur) | 2.0.0 | Removes the ugly motion blur while sprinting, recentering the camera, and using the grappling hook. |
 | [Quiet Turn-Start Recovery](mods/p5rpc.quietregen) | 2.0.0 | Silences the sound played when HP/SP is restored at the start of a turn by abilities (Regenerate, Invigorate...) or accessories. |
 | [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions, and smoothen fast travel animations. |
-| [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. |
+| [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. Probably a bit buggy. |
 
 ## Install
 
