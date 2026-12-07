@@ -12,6 +12,8 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
   - `mods/Directory.Build.props` and `.targets` give every mod the same csproj settings and compile `shim/*.cs` into it.
   - Only package: `Reloaded.Mod.Interfaces` 2.4.0; the mods have no `ModDependencies`.
 - `dist/<id>` holds only ModConfig.json, Preview.png, `<id>.deps.json`, `<id>.dll`, `<id>.pdb`, `<id>.native.dll`.
+  - Exception: `dist/p5rpc.dlss` also holds `nvngx_dlss.dll` and `LICENSE-*.txt`: Luma, FidelityFX, NVIDIA-DLSS, MinHook.
+  - They are copied by a POST_BUILD step of `p5rpc.dlss.native`.
 
 ### Offline checks (`tests/install_check`)
 
@@ -20,6 +22,17 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - Maps the Steam `P5R.exe` at its preferred base 0x140000000; P5R.exe has no relocations.
   - The check exe is linked at image base 0x10000000000 to keep that range free.
 - `<id>.json` = the default settings of the mod.
+
+### DLSS frame check (`tests/dlss_check`)
+
+- Git-ignored; target `check.dlss_frame`, added only when the DLSS SDK and `tests/dlss_check/main.cpp` exist.
+- Run: `build/tests/check.dlss_frame.exe <absolute folder with nvngx_dlss.dll>`; exit code 0 = all checks passed.
+  - A relative folder makes NGX's `nvLoadSignedLibraryW` fail on the bundled DLL; Reloaded passes absolute paths.
+  - `build/tests/dlss_run` holds a copy of `nvngx_dlss.dll` for this.
+- Simulates 4 frames on a real device: native size with output unknown, DLAA, 50% scale, switch off.
+  - Uses the game's light, bloom select and FXAA pixel shaders, found by CRC in P5R.exe.
+  - Patches the present function to `mov al,1; ret`; jumps from the upload and sampler functions into capture functions.
+- Checks jitter, the slot 2 re-send, sampler bias -1 and -2, the Map conversion, the DLAA color readback, NGX round-trip.
 
 ## Shim and native contract
 
@@ -52,6 +65,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 | p5rpc.setpalacesecurity | 2.0.0 | |
 | p5rpc.performancefix | 0.8.0 | |
 | p5rpc.perfprobe | 0.15.0 | local only; `.gitignore` with `*` in its folder |
+| p5rpc.dlss | 0.2.0 | built only when `third_party/dlss/include/nvsdk_ngx.h` exists |
 
 #### Confidant toggles (`p5rpc.confidanttoggles`)
 
@@ -66,6 +80,30 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 
 - A failed driver check skips the upload patches and also fast travel; kept from the C# version.
 - `timeBeginPeriod(1)` is held while "Smooth loading" is on; start-up logs the timer resolution.
+
+#### DLSS (`p5rpc.dlss`; `UseDlss`, `SharperTextures`, `FixAttachedMotion`, `Sharpening`)
+
+- Goal: Luma's P5R DLSS without ReShade's per-call overhead; ReShade effects must keep working.
+- Mode = the in-game Rendering Scale; no DLSS mode setting; above 100% the game's own downscale stays.
+- Engine addresses, layouts, shader CRCs, NGX ABI: `mods/p5rpc.dlss/reverse-engineering.md`.
+- SDK: NVIDIA/DLSS commit `9981c63`; headers and `nvngx_dlss.dll` in git-ignored `third_party/dlss`.
+  - `nvngx_dlss.dll` 310.9.16; SHA-256 D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E.
+- Luma license: custom MIT; reuse must name the authors or project; `LICENSE-Luma.txt` ships with the mod.
+- Globals holding Direct3D objects are leaked on purpose; their static destructors gave exit code 0x87A at exit.
+- On this PC the NVIDIA app's DLSS override is on; NGX loads 310.9.16 from `C:\ProgramData\NVIDIA\NGX\models\dlss`.
+- Offline frame check passes: DLAA at 1280x720 and 640x360 to 1280x720.
+- GCC's `-Wmissing-field-initializers` rejects partial designated initializers of SDK structs.
+  - The 30-field `NVSDK_NGX_D3D11_DLSS_Eval_Params` is therefore filled by field assignments.
+- Review: kept the `Matrix::m` field name (as in `D3DMATRIX::m`) and `*_SOURCE` for HLSL source strings.
+
+##### Sharpening (`Sharpening`, 0-100%, default 20%)
+
+- User choices: RCAS; only while DLSS runs; one slider, 0% = off.
+- RCAS from FidelityFX FSR 1 `ffx_fsr1.h` `FsrRcasF`, checked against the GitHub source; noise removal left out.
+- In the merge compute shader; HDR colors tonemapped with `c / (1 + max(c))` and mapped back.
+- Strength = slider / 100 = FSR's `con.x` = `exp2(-stops)`; 50% = 1 stop.
+- A frame where DLSS fails gets strength 0: the merge input is then the render-size scene color.
+- Frame check: with 50%, the uniform DLAA readback stays 0.500 0.250 0.125 0.750.
 
 #### Performance Probe (`p5rpc.perfprobe`)
 

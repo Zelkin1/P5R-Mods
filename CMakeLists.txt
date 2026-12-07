@@ -72,6 +72,38 @@ add_mod(p5rpc.confidanttoggles)
 add_mod(p5rpc.nodashblur)
 add_mod(p5rpc.performancefix LIBRARIES d3d11 winmm ntdll)
 
+# WHY: the NVIDIA DLSS SDK may not be redistributed in the repository; the mod builds only when
+# its headers and nvngx_dlss.dll were downloaded into third_party/dlss (see the mod README).
+set(DLSS_SDK_DIR ${CMAKE_SOURCE_DIR}/third_party/dlss)
+if(EXISTS ${DLSS_SDK_DIR}/include/nvsdk_ngx.h)
+    add_mod(p5rpc.dlss LIBRARIES d3d11 d3dcompiler_47 advapi32)
+    target_include_directories(p5rpc.dlss.code SYSTEM PRIVATE ${DLSS_SDK_DIR}/include)
+    add_custom_command(TARGET p5rpc.dlss.native POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLSS_SDK_DIR}/nvngx_dlss.dll
+                ${DIST_DIR}/p5rpc.dlss/nvngx_dlss.dll
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_SOURCE_DIR}/mods/p5rpc.dlss/LICENSE-Luma.txt
+                ${DIST_DIR}/p5rpc.dlss/LICENSE-Luma.txt
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_SOURCE_DIR}/mods/p5rpc.dlss/LICENSE-FidelityFX.txt
+                ${DIST_DIR}/p5rpc.dlss/LICENSE-FidelityFX.txt
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLSS_SDK_DIR}/LICENSE.txt
+                ${DIST_DIR}/p5rpc.dlss/LICENSE-NVIDIA-DLSS.txt
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_SOURCE_DIR}/third_party/minhook/LICENSE.txt
+                ${DIST_DIR}/p5rpc.dlss/LICENSE-MinHook.txt
+    )
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/dlss_check/main.cpp)
+        add_executable(check.dlss_frame tests/dlss_check/main.cpp)
+        target_link_libraries(check.dlss_frame PRIVATE p5rpc.dlss.code)
+        target_include_directories(check.dlss_frame SYSTEM PRIVATE ${DLSS_SDK_DIR}/include)
+        target_link_options(check.dlss_frame PRIVATE -static -Wl,--image-base,0x10000000000)
+        set_target_properties(check.dlss_frame PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+        )
+    endif()
+endif()
+
 # WHY: the Performance Probe is a local diagnostic kept out of the repository.
 if(EXISTS ${CMAKE_SOURCE_DIR}/mods/p5rpc.perfprobe)
     add_mod(p5rpc.perfprobe LIBRARIES d3d11 winmm user32)

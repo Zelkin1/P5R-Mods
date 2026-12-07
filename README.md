@@ -9,15 +9,16 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 | [Quiet Navigator (Battle)](mods/p5rpc.quietnavigator) | 2.0.0 | Silences all or individual navigators for different battle line categories. |
 | [No Sprint Blur](mods/p5rpc.nodashblur) | 2.0.0 | Removes the ugly motion blur while sprinting, recentering the camera, and using the grappling hook. |
 | [Quiet Turn-Start Recovery](mods/p5rpc.quietregen) | 2.0.0 | Silences the sound played when HP/SP is restored at the start of a turn by abilities (Regenerate, Invigorate...) or accessories. |
-| [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions, and smoothen fast travel animations. |
+| [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions and smooths fast-travel animations. |
 | [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. Probably a bit buggy. |
+| [P5R DLSS](mods/p5rpc.dlss) | 0.2.0 | Adds NVIDIA DLSS and DLAA, set by the in-game Rendering Scale, and an optional sharpening filter. Needs no ReShade. Based on kstuedem's Persona 5 Royal module of Luma. Needs an RTX GPU. |
 
 ## Install
 
 1. Download the zip of the mod you want from the [Releases page](https://github.com/amarret/p5r-mods/releases).
 2. Extract it into `Reloaded-II\Mods` (each zip contains one mod folder).
 3. In Reloaded-II, select Persona 5 Royal and tick the mod. The mods do not need other Reloaded-II mods.
-4. Right-click the mod → **Configure Mod** to cnfigure options. Changes are applied while the game is running.
+4. Right-click the mod → **Configure Mod** to change its options. Changes apply while the game is running.
 
 ## Source code and building
 
@@ -31,6 +32,7 @@ and sends its settings to the C++ part.
 | `core` | C++ code that all mods share: hooks, byte-signature search, code patches, the log and the settings reader. |
 | `shim` | The shared C# part. It loads `<mod id>.native.dll` and sends the settings to it as JSON. |
 | `third_party/minhook` | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4, the hooking library. |
+| `third_party/dlss` | The NVIDIA DLSS SDK files that P5R DLSS needs. They are not in the repository; the [P5R DLSS README](mods/p5rpc.dlss/README.md) tells how to get them. |
 
 To build the mods, you need these tools:
 

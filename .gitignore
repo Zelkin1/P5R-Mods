@@ -5,3 +5,4 @@ dist/
 .vs/
 *.user
 __pycache__/
+third_party/dlss/
