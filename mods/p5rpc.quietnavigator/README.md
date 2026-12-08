@@ -10,6 +10,7 @@ Japanese voices.
 | Enemy knocked down | Everything the navigator says because enemies were knocked to the floor, by a crit or a weakness ("One enemy on the floor!", "Three enemies knocked down!", "Now! Surround 'em!"...) |
 | Weakness comments when analysing enemies | The comment made when an enemy is analysed ("Fire is its weak point!", "It's strong, but weak to gunfire!", "Don't use Ice skills!", "I don't see a weakness...") |
 | Baton Pass | Everything the navigator says because a Baton Pass was made ("All right! On to the next!", "A second Baton Pass! Nice!", "Everyone passed the baton!"), plus the comments on the power boost it gives ("The Baton Pass powered you up!", "Your power's going up!"...). Hints that *suggest* a Baton Pass still play. |
+| Weakness hints when pressing RB | The hint the navigator gives when you press RB to auto-target a weakness ("This move should work!", "Guns should work fine!", "We can't hit the enemy's weak spot right now...", "I don't know their weakness..."). Off by default. |
 | Morgana / Makoto / Futaba / Akechi | Who the switches above apply to |
 
 A line is silenced when its event is switched on **and** the character saying it is switched on. Makoto
@@ -42,6 +43,11 @@ five slots:
 - **Slot 60, enemy analysed**: this method plays its comment straight away, so when it is switched on for
   the speaker the method is skipped. A separate check from the game decides whether Makoto or the navigator
   would give it.
+
+The RB weakness hints come from slots 29 to 39, one slot for each kind of hint. These slots queue messages
+442-457 (`btl_support_NN_443` to `btl_support_NN_458`) for all three navigators. No other event queues these
+messages, and the message number alone identifies a hint. The mod therefore leaves these slots alone: when the
+switch and the speaker are on, the per-frame routine discards any line with one of these message numbers.
 
 Because it works on events, every line an event can produce is covered: the per-character reactions,
 generic ones, Violet's lines added in Royal, and the voice-only variants. The audio language only changes

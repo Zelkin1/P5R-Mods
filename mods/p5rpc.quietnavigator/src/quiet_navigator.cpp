@@ -19,8 +19,9 @@
 // `AKECHI`), and the battle reports each event through one virtual method per vtable slot. The
 // mod replaces those slots. For an event that queues lines, it runs the game handler, tags the
 // queued lines, and drops them when the per-frame line routine is about to start them. The
-// analysis handler plays its comment at once; the mod skips that handler instead. Nothing on
-// disk or in the save is changed.
+// analysis handler plays its comment at once; the mod skips that handler instead. The weakness
+// hints after RB are matched by their message index, with no replaced slot. Nothing on disk or
+// in the save is changed.
 
 namespace {
 
@@ -76,6 +77,12 @@ const int BATON_PASS_SLOT = 62;                // Baton Pass made
 const int FIRST_BOOST_MESSAGE = 749;
 const int LAST_BOOST_MESSAGE = 754;
 
+// Message indexes of the weakness hints that the navigator gives after RB. Vtable slots 29 to 39
+// queue these hints and no other lines. The mod matches the messages; otherwise, it would replace
+// 11 more slots per navigator.
+const int FIRST_HINT_MESSAGE = 442;
+const int LAST_HINT_MESSAGE = 457;
+
 // Tags older than this are dropped. The game can free a queued line without the per-frame line
 // routine finishing it, and a new line at the same address could then inherit the tag.
 const uint64_t TAG_MAX_AGE_MS = 30000;
@@ -86,6 +93,7 @@ enum class LineKind {
     KNOCKDOWN,
     ANALYSIS,
     BATON_PASS,
+    WEAKNESS_HINT,
 };
 
 const LineKind ALL_KINDS[] = {
@@ -93,6 +101,7 @@ const LineKind ALL_KINDS[] = {
     LineKind::KNOCKDOWN,
     LineKind::ANALYSIS,
     LineKind::BATON_PASS,
+    LineKind::WEAKNESS_HINT,
 };
 
 // Every replaced event handler takes and forwards six arguments: `self`, `battle`, two register
@@ -182,6 +191,8 @@ const char* get_kind_name(LineKind kind)
         return "Analysis";
     case LineKind::BATON_PASS:
         return "BatonPass";
+    case LineKind::WEAKNESS_HINT:
+        return "WeaknessHint";
     }
     return "";
 }
@@ -366,6 +377,13 @@ bool is_baton_boost_message(int message)
 }
 
 
+// `is_weakness_hint_message` tells whether a navigator message is a weakness hint given after RB.
+bool is_weakness_hint_message(int message)
+{
+    return message >= FIRST_HINT_MESSAGE && message <= LAST_HINT_MESSAGE;
+}
+
+
 // `on_queued_event` handles the battle events that queue their lines. It runs the game handler,
 // then tags the lines that the handler appended to the navigator's list for
 // `on_play_navigator_line` to drop. With `is_boost_only`, it tags only Baton Pass boosts.
@@ -500,15 +518,32 @@ const SlotPatch SLOT_PATCHES[SLOT_COUNT] = {
 };
 
 
-// `on_play_navigator_line` replaces the per-frame line routine. Before a tagged line starts, it
-// answers "finished" when the settings silence that line, and the game then frees the line
-// without showing or voicing it.
+// `find_line_kind` returns the kind of a queued line entry: the battle event in its tag, or a
+// weakness hint for an untagged line with a hint message. It returns false for other lines.
+bool find_line_kind(uint8_t* entry, int message_id, LineKind* kind)
+{
+    if (find_tag(entry, message_id, kind)) {
+        return true;
+    }
+
+    // Weakness hints are queued by slots that the mod does not replace, and carry no tag.
+    if (is_weakness_hint_message(message_id)) {
+        *kind = LineKind::WEAKNESS_HINT;
+        return true;
+    }
+    return false;
+}
+
+
+// `on_play_navigator_line` replaces the per-frame line routine. Before a tagged line or a
+// weakness hint starts, it answers "finished" when the settings silence that line, and the game
+// then frees the line without showing or voicing it.
 int on_play_navigator_line(uint8_t* entry, intptr_t battle, int navigator_id, float frame_time)
 {
     if (entry != nullptr && is_not_started(entry)) {
         int message = read_message_id(entry);
         LineKind kind;
-        if (find_tag(entry, message, &kind)) {
+        if (find_line_kind(entry, message, &kind)) {
             int speaker = read_speaker(entry, navigator_id);
             if (is_silenced(kind, speaker)) {
                 remove_tag(entry);
@@ -603,6 +638,10 @@ void apply(const core::Settings& settings)
             .bit = get_kind_bit(LineKind::BATON_PASS),
         },
         {
+            .name = "SilenceWeaknessHints",
+            .bit = get_kind_bit(LineKind::WEAKNESS_HINT),
+        },
+        {
             .name = "Morgana",
             .bit = get_speaker_bit(MORGANA),
         },
@@ -655,8 +694,8 @@ void mod::start(const core::Settings& settings)
     uint8_t* play_line = core::find_pattern(PLAY_NAVIGATOR_LINE_SIGNATURE);
     if (play_line == nullptr) {
         core::write_log("Could not find the navigator line routine (unsupported game version, or "
-                        "another mod has replaced it). Critical-hit and knockdown lines will not "
-                        "be silenced.");
+                        "another mod has replaced it). Critical-hit, knockdown and weakness-hint "
+                        "lines will not be silenced.");
     } else if (core::create_hook(play_line, on_play_navigator_line,
                                  &original_play_navigator_line) &&
                core::enable_hook(play_line)) {

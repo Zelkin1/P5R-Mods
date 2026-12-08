@@ -42,31 +42,40 @@ public class Config : Configurable<Config>
     [Display(Order = 3)]
     public bool SilenceBatonPass { get; set; } = true;
 
+    [Category("01. Lines to silence")]
+    [DisplayName("Weakness hints when pressing RB")]
+    [Description("On = the hint the navigator gives when you press RB to auto-target a weakness (\"This move should work!\", " +
+                 "\"Guns should work fine!\", \"We can't hit the enemy's weak spot right now...\", \"I don't know their " +
+                 "weakness...\") is dropped: no voice and no dialogue window. Off = it plays as usual.")]
+    [DefaultValue(false)]
+    [Display(Order = 4)]
+    public bool SilenceWeaknessHints { get; set; } = false;
+
     [Category("02. Navigators")]
     [DisplayName("Morgana")]
     [Description("On = the lines switched on above are silenced when Morgana is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 4)]
+    [Display(Order = 5)]
     public bool Morgana { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Makoto")]
     [Description("On = the lines switched on above are silenced when Makoto is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 5)]
+    [Display(Order = 6)]
     public bool Makoto { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Futaba")]
     [Description("On = the lines switched on above are silenced when Futaba is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 6)]
+    [Display(Order = 7)]
     public bool Futaba { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Akechi")]
     [Description("On = the lines switched on above are silenced when Akechi is navigating.")]
     [DefaultValue(true)]
-    [Display(Order = 7)]
+    [Display(Order = 8)]
     public bool Akechi { get; set; } = true;
 }
