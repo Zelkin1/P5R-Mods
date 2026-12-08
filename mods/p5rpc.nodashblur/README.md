@@ -1,9 +1,9 @@
-# Remove Screen Filters (P5R PC, Reloaded-II)
+# Remove Screen Effects (P5R PC, Reloaded-II)
 
 Removes screen filters: the radial blur that covers the screen while Joker sprints, and with it the washed-out
 colours; the blur and colour wash while the camera swings round (as when it recentres behind Joker); and, if wanted,
 the slow blue pulse of a low security level and the pulse of a high security level in Palaces. The white speed lines
-and the camera's FOV change stay exactly as they are. (Formerly "No Sprint Blur"; the mod's ID is still
+and the camera's FOV change stay exactly as they are. (Formerly "No Sprint Blur" and "Remove Screen Filters"; the mod's ID is still
 `p5rpc.nodashblur`.)
 
 | Switch | Default | Effect |
@@ -18,7 +18,7 @@ and the camera's FOV change stay exactly as they are. (Formerly "No Sprint Blur"
 
 1. Download `p5rpc.nodashblur-<version>.zip` from the [Releases page](https://github.com/amarret/p5r-mods/releases)
    and extract it into `Reloaded-II\Mods` (replace any older copy).
-2. In Reloaded-II, select Persona 5 Royal and tick **Remove Screen Filters**. It does not need other mods.
+2. In Reloaded-II, select Persona 5 Royal and tick **Remove Screen Effects**. It does not need other mods.
 3. Right-click the mod → **Configure Mod** to change the switches. Changes apply straight away, even while sprinting.
 
 At start-up the Reloaded console shows `Hooked the sprint camera effect at 0x...`, `Hooked the target-point leap

@@ -3,6 +3,7 @@
 #include "core/mod_main.h"
 #include "screen_filters.h"
 
+// STALE: the mod is now named Remove Screen Effects.
 // Entry points of the Remove Screen Filters mod: they pass the switches to the blur and filter
 // hooks in `blur.cpp` and `filters.cpp`, and log their values.
 

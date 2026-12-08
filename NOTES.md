@@ -78,7 +78,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - RB weakness hints (`SilenceWeaknessHints`, default off): matched by message index 442-457, not by a replaced slot.
   - Slots 29-39 queue only these messages; they are called only from the battle UI handler 0x140a985a0.
 
-#### Remove Screen Filters (`p5rpc.nodashblur`)
+#### Remove Screen Effects (`p5rpc.nodashblur`)
 
 - 2.2.2: task log removed (task-creation hook at 0x1401943D0, `screenfilters-log.txt`); hunt finished.
 
