@@ -1,7 +1,8 @@
+#include <windows.h>
+
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
-#include <string>
+#include <cstring>
 
 #include "core/hook.h"
 #include "core/image.h"
@@ -13,24 +14,47 @@ namespace filters {
 
 namespace {
 
-// Byte signature for the engine's task creation (P5R.exe+0x1943D0 in the Steam version).
-const char* TASK_CREATE_SIGNATURE =
-    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 20 48 8B F1 41 8B E9 "
-    "48 8B 0D ?? ?? ?? ?? 45 8B F0 48 8B FA E8";
+// WHY: the render callback of task `fld_dng_filter` (P5R.exe+0x11C5590) draws the Palace security
+// effect. Its update pulses one layer on a 4-second cycle, and the draw colors all layers by the
+// security level: cyan below 60%, then yellow, orange, and red at 90%.
+const char* SECURITY_EFFECT_DRAW_SIGNATURE =
+    "48 8B C4 53 55 56 57 41 54 41 55 41 56 41 57 48 81 EC A8 01 00 00 48 8B 69 48 45 33 E4 0F "
+    "29 70 A8 0F 29 78 98 44 0F 29 40 88 F6 85 94 00 00 00 01";
 
-// The task log lists only the tasks with a name that contains one of these parts; otherwise, it
-// would list every task the game creates. It stops after `MAX_LOGGED_TASKS` lines, and task names
-// are cut at `MAX_TASK_NAME_LENGTH` characters.
-const char* LOGGED_NAME_PARTS[] = {"filter", "dng", "heart", "fls_back", "cross_fade"};
-const int MAX_LOGGED_TASKS = 200;
-const int MAX_TASK_NAME_LENGTH = 64;
+// WHY: the draw picks the security COUNT with the flag check at `FLAG_CHECK_CALL_OFFSET`, reads it
+// at `COUNTS_LOAD_OFFSET` (`mov eax, [rdx+rax*4+counts]`, with `rdx` = image base, and the
+// displacement after the opcode, ModRM, and SIB bytes), and compares it with 60 at
+// `LEVEL_COMPARE_OFFSET`. The detour reads the level the same way. The draw first looks the COUNT
+// up in a 2-entry table at P5R.exe+0x188E4D0; it holds COUNTs 14 and 15 only. COUNT 135 replaces
+// COUNT 131 while flag 0x50000016 is set.
+const int FLAG_CHECK_CALL_OFFSET = 0x16E;
+const int COUNTS_LOAD_OFFSET = 0x1A8;
+const int COUNTS_DISPLACEMENT_OFFSET = 3;
+const int LEVEL_COMPARE_OFFSET = 0x1AF;
+const uint32_t SECOND_METER_FLAG = 0x50000016;
+const int SECURITY_COUNT = 0x83;
+const int SECOND_SECURITY_COUNT = 0x87;
+const int32_t LOW_SECURITY_LIMIT = 60;
 
-// Byte signature for the draw that the field color filter task queues each frame
-// (P5R.exe+0x118D210 in the Steam version).
-const char* SKY_FILTER_DRAW_SIGNATURE =
-    "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 54 41 56 41 57 48 81 EC 80 00 "
-    "00 00 8B 0D ?? ?? ?? ?? 45 33 C0 0F 29 70 D8 48 8B FA 0F 29 78 C8 44 0F 29 40 B8 44 0F 29 "
-    "48 A8";
+// WHY: in a Palace, a noise blur runs every frame with changing strength and alpha, and dropping
+// every noise blur stopped the slow Palace pulse in a probe measurement. It comes from no direct
+// call of the noise blur submitter. GFD post-effect objects submit through a class table
+// (P5R.exe+0x1DE23D0, `EFFECT_CLASS_SIZE` bytes per class, with the class name at +0x00 and the
+// submit function at `CLASS_SUBMIT_OFFSET`). The class name getter (P5R.exe+0x24BAD0) loads the
+// table address with `lea rcx, [rip + table]` at `TABLE_LEA_OFFSET`. The noise blur class name
+// is "ノイズブラー" in UTF-8. TODO: confirm in game.
+const char* EFFECT_NAME_SIGNATURE = "8B C1 48 8D 0D ?? ?? ?? ?? 48 8D 04 80 48 03 C0 48 8B 04 C1 C3";
+const int TABLE_LEA_OFFSET = 2;
+const int TABLE_LEA_LENGTH = 7;
+const int EFFECT_CLASS_SIZE = 0x50;
+const int CLASS_SUBMIT_OFFSET = 8;
+const int NOISE_BLUR_CLASS_INDEX = 3;
+const char NOISE_BLUR_CLASS_NAME[] =
+    "\xE3\x83\x8E\xE3\x82\xA4\xE3\x82\xBA\xE3\x83\x96\xE3\x83\xA9\xE3\x83\xBC";
+
+// WHY: outside a Palace, the security COUNT keeps the last Palace level; other noise blurs there
+// would otherwise be skipped too. The filter draw runs every frame in a Palace.
+const uint64_t PALACE_RECENT_MS = 500;
 
 // Byte signature for the code that sets the alert pulse intensity (P5R.exe+0x10BE070 in the
 // Steam version). It loads the range ends 60 and 100 into `xmm1` and `xmm2`, converts the
@@ -42,110 +66,43 @@ const char* ALERT_INTENSITY_SIGNATURE =
 const int LEVEL_CALL_OFFSET = 0x17;
 const uint8_t CALL_OPCODE = 0xE8;        // x86 `call rel32`
 
-// The hook passes `argument_4` to `argument_6` and `argument_11` through unchanged.
-// TODO: confirm what these task creation arguments mean.
-using TaskCreateFn = intptr_t(intptr_t parent, const char* name, intptr_t priority,
-                              intptr_t argument_4, intptr_t argument_5, intptr_t argument_6,
-                              intptr_t update, intptr_t render, intptr_t destroy, intptr_t work,
-                              intptr_t argument_11);
-using SkyFilterDrawFn = intptr_t(intptr_t unused, intptr_t filter);
+using SecurityEffectDrawFn = intptr_t(intptr_t task);
+using FlagCheckFn = bool(uint32_t flag);
+using NoiseBlurSubmitFn = intptr_t(const uint8_t* parameters);
 using MapLevelFn = float(float level, float low, float high);
 
 // The switches and counters below are atomic: the hooks read them on game threads, while the
 // settings code writes the switches from other threads.
-TaskCreateFn* original_task_create = nullptr;
-std::atomic<int> logged_task_count = 0;
-
-SkyFilterDrawFn* original_sky_filter_draw = nullptr;
-std::atomic<bool> is_sky_filter_removed = true;
-std::atomic<int> skipped_sky_filter_draws = 0;
+SecurityEffectDrawFn* original_security_effect_draw = nullptr;
+FlagCheckFn* check_flag = nullptr;
+const int32_t* security_counts = nullptr;
+std::atomic<bool> is_low_security_effect_removed = false;
+std::atomic<int> skipped_security_effect_draws = 0;
+std::atomic<uint64_t> last_filter_draw_ms = 0;
+NoiseBlurSubmitFn* original_noise_blur = nullptr;
+std::atomic<int> skipped_noise_blurs = 0;
 
 MapLevelFn* original_map_level = nullptr;
 std::atomic<bool> is_alert_pulse_removed = false;
 
 
-// `read_task_name` copies a task name for the log. It stops at the terminating zero or any other
-// character outside printable ASCII, and after at most `MAX_TASK_NAME_LENGTH` characters.
-std::string read_task_name(const char* name)
+int32_t read_security_level()
 {
-    const char FIRST_PRINTABLE = ' ';
-    const char LAST_PRINTABLE = '~';
-    int length = 0;
-    while (length < MAX_TASK_NAME_LENGTH && name[length] >= FIRST_PRINTABLE &&
-           name[length] <= LAST_PRINTABLE) {
-        length++;
-    }
-    return std::string(name, length);
+    int count_index = check_flag(SECOND_METER_FLAG) ? SECOND_SECURITY_COUNT : SECURITY_COUNT;
+    return security_counts[count_index];
 }
 
 
-// `describe_address` writes a game code address as an offset from the P5R.exe base, or "none"
-// for a missing callback. Unlike the absolute address, the offset does not depend on where
-// Windows loads the game; an address outside P5R.exe gives a meaningless offset.
-std::string describe_address(intptr_t address)
+// WHY: the task keeps running while its draw is skipped. Its pulse timing and fade stay current,
+// and the effect shows again at once when the level reaches 60% or the switch goes off.
+intptr_t on_security_effect_draw(intptr_t task)
 {
-    if (address == 0) {
-        return "none";
-    }
+    last_filter_draw_ms = GetTickCount64();
+    if (!is_low_security_effect_removed || read_security_level() >= LOW_SECURITY_LIMIT)
+        return original_security_effect_draw(task);
 
-    char text[48];
-    uintptr_t offset = address - reinterpret_cast<intptr_t>(core::game_image().base);
-    snprintf(text, sizeof text, "P5R.exe+0x%llX", static_cast<unsigned long long>(offset));
-    return text;
-}
-
-
-// `is_logged_task` checks whether a task name contains one of the `LOGGED_NAME_PARTS`.
-bool is_logged_task(const std::string& name)
-{
-    for (const char* part : LOGGED_NAME_PARTS) {
-        if (name.find(part) != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
-
-// `on_task_create` replaces the engine's task creation and logs each screen-filter task with its
-// callbacks. The log helps to find a bluish filter that the mod does not identify yet.
-intptr_t on_task_create(intptr_t parent, const char* name, intptr_t priority,
-                        intptr_t argument_4, intptr_t argument_5, intptr_t argument_6,
-                        intptr_t update, intptr_t render, intptr_t destroy, intptr_t work,
-                        intptr_t argument_11)
-{
-    intptr_t task = original_task_create(parent, name, priority, argument_4, argument_5,
-                                         argument_6, update, render, destroy, work, argument_11);
-    if (task == 0 || name == nullptr) {
-        return task;
-    }
-
-    // Two threads could both pass the cap check and log one extra line; this is harmless.
-    std::string task_name = read_task_name(name);
-    if (is_logged_task(task_name) && logged_task_count < MAX_LOGGED_TASKS) {
-        logged_task_count++;
-        std::string update_text = describe_address(update);
-        std::string render_text = describe_address(render);
-        std::string destroy_text = describe_address(destroy);
-        core::write_log("Task created: %s (update %s, render %s, destroy %s).", task_name.c_str(),
-                        update_text.c_str(), render_text.c_str(), destroy_text.c_str());
-    }
-    return task;
-}
-
-
-// `on_sky_filter_draw` skips the draw that the field color filter task queues each frame while a
-// filter is set. The task keeps its filter state and fade timing; switching back shows the
-// filter at once.
-intptr_t on_sky_filter_draw(intptr_t unused, intptr_t filter)
-{
-    if (!is_sky_filter_removed) {
-        return original_sky_filter_draw(unused, filter);
-    }
-
-    // The draw runs every frame; only the first skipped draw is logged.
-    if (++skipped_sky_filter_draws == 1) {
-        core::write_log("Removed the slow bluish filter (shown once per session).");
+    if (++skipped_security_effect_draws == 1) {
+        core::write_log("Removed the low security effect (shown once per session).");
     }
     return 0;
 }
@@ -162,44 +119,82 @@ float on_map_level(float level, float low, float high)
     return original_map_level(level, low, high);
 }
 
+
+intptr_t on_noise_blur(const uint8_t* parameters)
+{
+    bool is_in_palace = GetTickCount64() - last_filter_draw_ms < PALACE_RECENT_MS;
+    bool is_low_level = is_in_palace && read_security_level() < LOW_SECURITY_LIMIT;
+    if (!is_low_security_effect_removed || !is_low_level)
+        return original_noise_blur(parameters);
+
+    if (++skipped_noise_blurs == 1) {
+        core::write_log("Removed the low security noise blur (shown once per session).");
+    }
+    return 0;
 }
 
 
-// `install_task_log` hooks the engine's task creation with `on_task_create`. Many filter tasks,
-// and the code that creates them, run from game code that stays encrypted; task creation is the
-// one place where all of them show.
-void install_task_log()
+// WHY: the table entry changes, not the submitter code. The direct noise blur calls of events,
+// fades, and the Third Eye keep the original submitter.
+void install_noise_blur_class()
 {
-    uint8_t* task_create = core::find_pattern(TASK_CREATE_SIGNATURE);
-    if (task_create == nullptr) {
-        core::write_log("Could not find the engine's task creation (unsupported game version); "
-                        "filter tasks are not logged.");
+    uint8_t* name_getter = core::find_pattern(EFFECT_NAME_SIGNATURE);
+    if (name_getter == nullptr) {
+        core::write_log("Could not find the post-effect classes (unsupported game version); the "
+                        "low security noise blur stays.");
         return;
     }
 
-    if (core::create_hook(task_create, on_task_create, &original_task_create) &&
-        core::enable_hook(task_create)) {
-        core::write_log("Hooked the engine's task creation at 0x%llX (filter tasks are logged).",
-                        core::hex(task_create));
+    uint8_t* classes = core::rip_target(&name_getter[TABLE_LEA_OFFSET], TABLE_LEA_LENGTH);
+    uint8_t* noise_blur_class = &classes[NOISE_BLUR_CLASS_INDEX * EFFECT_CLASS_SIZE];
+    const char* class_name = core::read_at<const char*>(noise_blur_class, 0);
+    if (class_name == nullptr || strcmp(class_name, NOISE_BLUR_CLASS_NAME) != 0) {
+        core::write_log("Low security noise blur: the post-effect classes do not look as "
+                        "expected; it stays.");
+        return;
     }
+
+    // WHY: `original_noise_blur` is set before the swap; the render thread could otherwise call
+    // the detour while it is still null.
+    void** submit_slot = reinterpret_cast<void**>(&noise_blur_class[CLASS_SUBMIT_OFFSET]);
+    original_noise_blur = reinterpret_cast<NoiseBlurSubmitFn*>(*submit_slot);
+    core::exchange_pointer(submit_slot, reinterpret_cast<void*>(on_noise_blur));
+    core::write_log("Hooked the post-effect noise blur at 0x%llX (low security effect).",
+                    core::hex(submit_slot));
+}
+
 }
 
 
-// `install_sky_filter` hooks the field color filter draw with `on_sky_filter_draw`.
-void install_sky_filter()
+void install_low_security_effect()
 {
-    uint8_t* draw = core::find_pattern(SKY_FILTER_DRAW_SIGNATURE);
+    uint8_t* draw = core::find_pattern(SECURITY_EFFECT_DRAW_SIGNATURE);
     if (draw == nullptr) {
-        core::write_log("Could not find the field's colour filter (unsupported game version); the "
-                        "slow bluish filter stays.");
+        core::write_log("Could not find the Palace security effect (unsupported game version); "
+                        "the low security effect stays.");
         return;
     }
 
-    if (core::create_hook(draw, on_sky_filter_draw, &original_sky_filter_draw) &&
-        core::enable_hook(draw)) {
-        core::write_log("Hooked the field's colour filter at 0x%llX (slow bluish filter).",
-                        core::hex(draw));
+    // WHY: a different instruction at one of these offsets would make the detour read another
+    // value as the level, or compare it with another limit.
+    bool is_flag_call = draw[FLAG_CHECK_CALL_OFFSET] == CALL_OPCODE;
+    bool is_counts_load = core::bytes_match(&draw[COUNTS_LOAD_OFFSET], {0x8B, 0x84, 0x82});
+    bool is_level_compare = core::bytes_match(&draw[LEVEL_COMPARE_OFFSET], {0x83, 0xF8, 0x3C});
+    if (!is_flag_call || !is_counts_load || !is_level_compare) {
+        core::write_log("Low security effect: the draw does not look as expected; it stays.");
+        return;
     }
+
+    int32_t counts_offset = core::read_i32(&draw[COUNTS_LOAD_OFFSET + COUNTS_DISPLACEMENT_OFFSET]);
+    security_counts = reinterpret_cast<const int32_t*>(core::image_address(counts_offset));
+    check_flag = reinterpret_cast<FlagCheckFn*>(core::call_target(&draw[FLAG_CHECK_CALL_OFFSET]));
+    if (!core::create_hook(draw, on_security_effect_draw, &original_security_effect_draw) ||
+        !core::enable_hook(draw)) {
+        return;
+    }
+    core::write_log("Hooked the Palace security effect at 0x%llX (low security effect).",
+                    core::hex(draw));
+    install_noise_blur_class();
 }
 
 
@@ -236,10 +231,9 @@ void install_alert_pulse()
 }
 
 
-// `set_sky_filter_removed` switches the bluish filter removal on or off from the next draw.
-void set_sky_filter_removed(bool is_removed)
+void set_low_security_effect_removed(bool is_removed)
 {
-    is_sky_filter_removed = is_removed;
+    is_low_security_effect_removed = is_removed;
 }
 
 

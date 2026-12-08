@@ -15,18 +15,14 @@ void set_removed(bool is_sprint_removed, bool is_turn_removed, bool is_leap_remo
 // Screen filters (filters.cpp): the slow bluish filter and the high security alert pulse.
 namespace filters {
 
-// `install_task_log` logs each new engine task with a name that contains a filter-related word
-// such as "filter" or "dng", up to 200 tasks. It helps find filters and changes nothing in the
-// game.
-void install_task_log();
-
+// STALE: replaced by `install_low_security_effect`, which hooks the Palace security effect draw.
 // `install_sky_filter` hooks the field color filter draw that shows the slow bluish filter.
-void install_sky_filter();
+void install_low_security_effect();
 
 // `install_alert_pulse` hooks the alert pulse intensity. The heartbeat sound and rumble stay.
 void install_alert_pulse();
 
-void set_sky_filter_removed(bool is_removed);
+void set_low_security_effect_removed(bool is_removed);
 void set_alert_pulse_removed(bool is_removed);
 
 }

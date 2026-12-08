@@ -9,7 +9,7 @@
 namespace {
 
 // Switches that remove the slow bluish filter and the high security pulse.
-bool is_sky_filter_removed = true;
+bool is_low_security_effect_removed = false;
 bool is_alert_pulse_removed = false;
 bool is_suspended = false;
 
@@ -26,7 +26,7 @@ const char* describe(bool is_removed)
 // `core::set_hooks_enabled` cannot switch it off; only the cleared flag restores the pulse.
 void apply_flags()
 {
-    filters::set_sky_filter_removed(is_sky_filter_removed && !is_suspended);
+    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
     filters::set_alert_pulse_removed(is_alert_pulse_removed && !is_suspended);
 }
 
@@ -38,31 +38,29 @@ void apply(const core::Settings& settings)
     bool is_sprint_removed = settings.get_bool("RemoveSprintBlur");
     bool is_turn_removed = settings.get_bool("RemoveTurnBlur");
     bool is_leap_removed = settings.get_bool("RemoveTargetLeapBlur");
-    is_sky_filter_removed = settings.get_bool("RemoveBluishFilter");
+    is_low_security_effect_removed = settings.get_bool("RemoveLowSecurityEffect");
     is_alert_pulse_removed = settings.get_bool("RemoveHighSecurityPulse");
 
     blur::set_removed(is_sprint_removed, is_turn_removed, is_leap_removed);
     apply_flags();
-    core::write_log("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Slow "
-                    "bluish filter: %s. High security pulse: %s.", describe(is_sprint_removed),
+    core::write_log("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Low "
+                    "security effect: %s. High security pulse: %s.", describe(is_sprint_removed),
                     describe(is_turn_removed), describe(is_leap_removed),
-                    describe(is_sky_filter_removed), describe(is_alert_pulse_removed));
+                    describe(is_low_security_effect_removed), describe(is_alert_pulse_removed));
 }
 
 }
 
 
+// STALE: the mod no longer writes its own log file.
 // `mod::start` opens the log file, applies the first settings, and installs the blur and filter
 // hooks. Each hook that cannot be installed leaves its effect vanilla, and the log says why.
 void mod::start(const core::Settings& settings)
 {
-    // The log file is opened first; otherwise, it would miss the settings and install messages.
-    core::mirror_log("screenfilters-log.txt", "Remove Screen Filters");
     apply(settings);
 
     blur::install();
-    filters::install_task_log();
-    filters::install_sky_filter();
+    filters::install_low_security_effect();
     filters::install_alert_pulse();
 }
 

@@ -30,12 +30,12 @@ public class Config : Configurable<Config>
     public bool RemoveTargetLeapBlur { get; set; } = false;
 
     [Category("02. Palaces")]
-    [DisplayName("Slow bluish filter")]
-    [Description("On = removes the slow bluish filter that fades in and out over the screen (the field's colour filter). " +
-                 "Off = vanilla; applies straight away.")]
-    [DefaultValue(true)]
+    [DisplayName("Hide low security filter")]
+    [Description("On = below 60% security, the Palace security effect no longer tints the screen blue or pulses; its " +
+                 "yellow, orange and red tints from 60% stay. Off = vanilla; applies at once.")]
+    [DefaultValue(false)]
     [Display(Order = 3)]
-    public bool RemoveBluishFilter { get; set; } = true;
+    public bool RemoveLowSecurityEffect { get; set; } = false;
 
     [Category("02. Palaces")]
     [DisplayName("High security pulse")]
