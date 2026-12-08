@@ -4,7 +4,7 @@ Adds NVIDIA DLSS to Persona 5 Royal. The in-game Rendering Scale selects the mod
 (anti-aliasing at the screen resolution). Below 100%, DLSS upscales the scene to the screen resolution. DLSS takes
 the place of the game's anti-aliasing (FXAA or SMAA). The mod needs an NVIDIA RTX GPU.
 
-The mod is based on kstuedem's Persona 5 Royal module of [Luma](https://github.com/Filoppi/Luma-Framework), the
+The mod is based on Idarion's Persona 5 Royal module of [Luma](https://github.com/Filoppi/Luma-Framework), the
 framework by Filippo Tarpini. The [Credits](#credits) section lists all the work that the mod uses.
 
 | Switch | Default | Effect |
@@ -108,7 +108,7 @@ The mod folder holds the license of each part in a `LICENSE-*.txt` file.
 
 | Work | Authors | What the mod uses | License |
 | --- | --- | --- | --- |
-| [Luma](https://github.com/Filoppi/Luma-Framework), Persona 5 Royal module | kstuedem (module), Filippo Tarpini (Luma) and the Luma contributors. Copyright (c) 2024+ Filippo Tarpini. | The method: the shader hashes, the frame cut, the jitter, the motion-vector decoding, the texture bias, the motion fix and the post-processing at the screen size. | Custom MIT, `LICENSE-Luma.txt` |
+| [Luma](https://github.com/Filoppi/Luma-Framework), Persona 5 Royal module | Idarion (module), Filippo Tarpini (Luma) and the Luma contributors. Copyright (c) 2024+ Filippo Tarpini. | The method: the shader hashes, the frame cut, the jitter, the motion-vector decoding, the texture bias, the motion fix and the post-processing at the screen size. | Custom MIT, `LICENSE-Luma.txt` |
 | [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | NVIDIA Corporation | `nvngx_dlss.dll`, and the SDK headers at build time. This software contains source code provided by NVIDIA Corporation. | NVIDIA RTX SDKs license, `LICENSE-NVIDIA-DLSS.txt` |
 | [AMD FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Copyright (c) 2021 Advanced Micro Devices, Inc. | The RCAS sharpening filter. | MIT, `LICENSE-FidelityFX.txt` |
 | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4 | Copyright (C) 2009-2017 Tsuda Kageyu. Hacker Disassembler Engine: Copyright (c) 2008-2009 Vyacheslav Patkov. | The function hooks. | BSD 2-Clause, `LICENSE-MinHook.txt` |

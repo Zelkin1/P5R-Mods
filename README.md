@@ -11,7 +11,7 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 | [Quiet Turn-Start Recovery](mods/p5rpc.quietregen) | 2.0.0 | Silences the sound played when HP/SP is restored at the start of a turn by abilities (Regenerate, Invigorate...) or accessories. |
 | [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions and smooths fast-travel animations. |
 | [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. Probably a bit buggy. |
-| [P5R DLSS](mods/p5rpc.dlss) | 0.2.0 | Adds NVIDIA DLSS and DLAA, set by the in-game Rendering Scale, and an optional sharpening filter. Needs no ReShade. Based on kstuedem's Persona 5 Royal module of Luma. Needs an RTX GPU. |
+| [P5R DLSS](mods/p5rpc.dlss) | 0.2.0 | Adds NVIDIA DLSS and DLAA, set by the in-game Rendering Scale, and an optional sharpening filter. Needs no ReShade. Based on Idarion's Persona 5 Royal module of Luma. Needs an RTX GPU. |
 
 ## Install
 

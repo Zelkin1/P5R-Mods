@@ -1,5 +1,5 @@
 This mod reuses parts of the Persona 5 Royal module of Luma
-(https://github.com/Filoppi/Luma-Framework). The module is by kstuedem, and Luma
+(https://github.com/Filoppi/Luma-Framework). The module is by Idarion, and Luma
 is by Filippo Tarpini and contributors. Luma's license follows.
 
 Custom MIT License

@@ -3,7 +3,7 @@
   "ModName": "P5R DLSS",
   "ModAuthor": "Zelkin",
   "ModVersion": "0.2.0",
-  "ModDescription": "Adds NVIDIA DLSS and DLAA to the game, set by the in-game Rendering Scale (100% = DLAA). It hooks the game's own renderer instead of every Direct3D call, so it adds almost no CPU cost per draw. Based on kstuedem's Persona 5 Royal module of Luma, the framework by Filippo Tarpini and contributors. Uses the NVIDIA DLSS SDK, AMD FidelityFX RCAS for sharpening, and MinHook. Needs an RTX GPU.",
+  "ModDescription": "Adds NVIDIA DLSS and DLAA to the game, set by the in-game Rendering Scale (100% = DLAA). It hooks the game's own renderer instead of every Direct3D call, so it adds almost no CPU cost per draw. Based on Idarion's Persona 5 Royal module of Luma, the framework by Filippo Tarpini and contributors. Uses the NVIDIA DLSS SDK, AMD FidelityFX RCAS for sharpening, and MinHook. Needs an RTX GPU.",
   "ModDll": "p5rpc.dlss.dll",
   "ModIcon": "Preview.png",
   "ModR2RManagedDll32": "x86/p5rpc.dlss.dll",
