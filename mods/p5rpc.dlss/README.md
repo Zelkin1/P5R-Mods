@@ -22,11 +22,10 @@ The mode depends on the ratio of render height to screen height:
 
 | Rendering Scale | DLSS mode |
 | --- | --- |
-| 99% to 100% | DLAA |
-| 66% to 98% | Quality |
-| 58% to 65% | Balanced |
-| 50% to 57% | Performance |
-| Below 50% | Ultra Performance |
+| 100% | DLAA |
+| 75% | Quality |
+| 50% | Performance |
+| Below 25% | Ultra Performance |
 | Above 100% | None. The game renders at the higher resolution and scales the image down, as in vanilla. |
 
 ## Install
@@ -38,13 +37,6 @@ The mode depends on the ratio of render height to screen height:
 
 Do not use this mod together with OptiScaler or Luma's Persona 5 Royal module. They change the same render passes.
 ReShade effects keep working.
-
-At start-up the Reloaded console shows `Camera jitter: hooked the constant upload at 0x...`,
-`Texture bias: hooked the sampler setup at 0x...`, `Direct3D 11 hooked (...)` and
-`DLSS on, sharper textures on, attached-object motion fix on, sharpening 20%.` At the first frame in the field, it shows the log of
-NVIDIA's NGX library, then `DLSS started.` and `DLSS feature created: <render size> to <screen size>.` If DLSS cannot
-run, the console shows `DLSS is off: <reason>.`, and the mod scales the frames up with bilinear filtering. The same
-lines go to `dlss-log.txt` in the mod folder.
 
 ## Why
 
