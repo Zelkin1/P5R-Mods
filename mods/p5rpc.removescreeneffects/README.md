@@ -84,7 +84,7 @@ not skip it there. The noise blurs that the game code calls directly (events, fa
 - 2.2.2 removes the task log (`screenfilters-log.txt` and the hook on the engine's task creation).
 - The "Slow bluish filter" switch of 1.6.0 to 2.0.0 hooked the field's color filter (`field/FILTER.FLD`). In the
   in-game test, that filter never drew in the Palaces, and the switch did nothing.
-- 2.3.0 removes the "High security pulse" switch, which did not work in game. It set the intensity of the alert
+- 1.3.0 removes the "High security pulse" switch, which did not work in game. It set the intensity of the alert
   pulse (`fld_alert_eff`) to 0.
 - v1.0.0 only handled the target-point leap effect, which is why it did nothing while sprinting.
 - If a game update moves the code, the log says which part could not be found and that blur simply stays.
