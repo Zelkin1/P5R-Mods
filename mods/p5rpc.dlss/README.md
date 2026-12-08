@@ -25,7 +25,6 @@ The mode depends on the ratio of render height to screen height:
 | 100% | DLAA |
 | 75% | Quality |
 | 50% | Performance |
-| Below 25% | Ultra Performance |
 | Above 100% | None. The game renders at the higher resolution and scales the image down, as in vanilla. |
 
 ## Install
