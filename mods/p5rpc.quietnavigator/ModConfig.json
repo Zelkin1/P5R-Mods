@@ -5,7 +5,6 @@
   "ModVersion": "2.1.0",
   "ModDescription": "Drops chosen navigator battle lines before they are voiced or shown in the dialogue window, for Morgana, Makoto, Futaba and Akechi. Choose by battle event: critical hits, enemies knocked down, Baton Passes, the weakness comments when an enemy is analysed, and the weakness hints when you press RB. Every other line plays as usual.",
   "ModDll": "p5rpc.quietnavigator.dll",
-  "ModIcon": "Preview.png",
   "ModR2RManagedDll32": "x86/p5rpc.quietnavigator.dll",
   "ModR2RManagedDll64": "x64/p5rpc.quietnavigator.dll",
   "ModNativeDll32": "",

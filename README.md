@@ -28,7 +28,7 @@ and sends its settings to the C++ part.
 | Folder | Contents |
 | --- | --- |
 | `mods/<mod id>/src` | The mod's C++ code. It builds into `<mod id>.native.dll`. |
-| `mods/<mod id>` | `Config.cs` (the settings that Reloaded-II shows), `ModConfig.json`, `Preview.png` and the README. |
+| `mods/<mod id>` | `Config.cs` (the settings that Reloaded-II shows), `ModConfig.json` and the README. |
 | `core` | C++ code that all mods share: hooks, byte-signature search, code patches, the log and the settings reader. |
 | `shim` | The shared C# part. It loads `<mod id>.native.dll` and sends the settings to it as JSON. |
 | `third_party/minhook` | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4, the hooking library. |

@@ -11,7 +11,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - C# part: CMake target `<id>.shim` runs `dotnet build` on the mod csproj; intermediates in `build/dotnet`.
   - `mods/Directory.Build.props` and `.targets` give every mod the same csproj settings and compile `shim/*.cs` into it.
   - Only package: `Reloaded.Mod.Interfaces` 2.4.0; the mods have no `ModDependencies`.
-- `dist/<id>` holds only ModConfig.json, Preview.png, `<id>.deps.json`, `<id>.dll`, `<id>.pdb`, `<id>.native.dll`.
+- `dist/<id>` holds only ModConfig.json, `<id>.deps.json`, `<id>.dll`, `<id>.pdb`, `<id>.native.dll`.
   - Exception: `dist/p5rpc.dlss` also holds `nvngx_dlss.dll` and `LICENSE-*.txt`: Luma, FidelityFX, NVIDIA-DLSS, MinHook.
   - They are copied by a POST_BUILD step of `p5rpc.dlss.native`.
 

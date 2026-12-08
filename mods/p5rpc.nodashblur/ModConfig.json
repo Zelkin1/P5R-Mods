@@ -5,7 +5,6 @@
   "ModVersion": "2.2.2",
   "ModDescription": "Removes screen filters: the radial blur and washed-out colours of the sprint effect, the blur while the camera swings round (recentring), and optionally the slow blue pulse of a low security level and the pulse of a high security level in Palaces. The white speed lines and the camera's FOV change stay.",
   "ModDll": "p5rpc.nodashblur.dll",
-  "ModIcon": "Preview.png",
   "ModR2RManagedDll32": "x86/p5rpc.nodashblur.dll",
   "ModR2RManagedDll64": "x64/p5rpc.nodashblur.dll",
   "ModNativeDll32": "",
