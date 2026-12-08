@@ -9,9 +9,9 @@
 
 namespace {
 
+// STALE: the high security pulse switch is removed.
 // Switches that remove the slow bluish filter and the high security pulse.
 bool is_low_security_effect_removed = false;
-bool is_alert_pulse_removed = false;
 bool is_suspended = false;
 
 
@@ -22,16 +22,17 @@ const char* describe(bool is_removed)
 }
 
 
+// STALE: only the low security switch is left; the alert pulse patch is removed.
 // `apply_flags` passes the filter switches to the filter hooks, and clears them while the mod is
 // suspended. The alert pulse patch retargets a game call instead of using a MinHook hook, and
 // `core::set_hooks_enabled` cannot switch it off; only the cleared flag restores the pulse.
 void apply_flags()
 {
     filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
-    filters::set_alert_pulse_removed(is_alert_pulse_removed && !is_suspended);
 }
 
 
+// STALE: the mod now reads four switches.
 // `apply` reads the five switches, passes them to the blur and filter hooks, and logs them. The
 // hooks use the new values from their next call, even while the game runs.
 void apply(const core::Settings& settings)
@@ -40,14 +41,13 @@ void apply(const core::Settings& settings)
     bool is_turn_removed = settings.get_bool("RemoveTurnBlur");
     bool is_leap_removed = settings.get_bool("RemoveTargetLeapBlur");
     is_low_security_effect_removed = settings.get_bool("RemoveLowSecurityEffect");
-    is_alert_pulse_removed = settings.get_bool("RemoveHighSecurityPulse");
 
     blur::set_removed(is_sprint_removed, is_turn_removed, is_leap_removed);
     apply_flags();
     core::write_log("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Low "
-                    "security effect: %s. High security pulse: %s.", describe(is_sprint_removed),
+                    "security effect: %s.", describe(is_sprint_removed),
                     describe(is_turn_removed), describe(is_leap_removed),
-                    describe(is_low_security_effect_removed), describe(is_alert_pulse_removed));
+                    describe(is_low_security_effect_removed));
 }
 
 }
@@ -62,7 +62,6 @@ void mod::start(const core::Settings& settings)
 
     blur::install();
     filters::install_low_security_effect();
-    filters::install_alert_pulse();
 }
 
 

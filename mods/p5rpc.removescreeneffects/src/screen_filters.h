@@ -12,6 +12,7 @@ void set_removed(bool is_sprint_removed, bool is_turn_removed, bool is_leap_remo
 
 }
 
+// STALE: the high security alert pulse switch is removed.
 // Screen filters (filters.cpp): the slow bluish filter and the high security alert pulse.
 namespace filters {
 
@@ -19,10 +20,6 @@ namespace filters {
 // `install_sky_filter` hooks the field color filter draw that shows the slow bluish filter.
 void install_low_security_effect();
 
-// `install_alert_pulse` hooks the alert pulse intensity. The heartbeat sound and rumble stay.
-void install_alert_pulse();
-
 void set_low_security_effect_removed(bool is_removed);
-void set_alert_pulse_removed(bool is_removed);
 
 }

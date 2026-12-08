@@ -1,0 +1,22 @@
+{
+  "ModId": "p5rpc.removescreeneffects",
+  "ModName": "Remove Screen Effects",
+  "ModAuthor": "Zelkin",
+  "ModVersion": "2.3.0",
+  "ModDescription": "Removes screen effects: the radial blur and washed-out colours of the sprint effect, the blur while the camera swings round (recentring), and optionally the slow blue pulse of a low security level in Palaces. The white speed lines and the camera's FOV change stay.",
+  "ModDll": "p5rpc.removescreeneffects.dll",
+  "ModR2RManagedDll32": "x86/p5rpc.removescreeneffects.dll",
+  "ModR2RManagedDll64": "x64/p5rpc.removescreeneffects.dll",
+  "ModNativeDll32": "",
+  "ModNativeDll64": "",
+  "IsLibrary": false,
+  "ReleaseMetadataFileName": "p5rpc.removescreeneffects.ReleaseMetadata.json",
+  "PluginData": {},
+  "IsUniversalMod": false,
+  "ModDependencies": [],
+  "OptionalDependencies": [],
+  "SupportedAppId": [
+    "p5r.exe"
+  ],
+  "ProjectUrl": ""
+}

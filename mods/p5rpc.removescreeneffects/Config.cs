@@ -36,12 +36,4 @@ public class Config : Configurable<Config>
     [DefaultValue(false)]
     [Display(Order = 3)]
     public bool RemoveLowSecurityEffect { get; set; } = false;
-
-    [Category("02. Palaces")]
-    [DisplayName("High security pulse")]
-    [Description("On = a security level of 60% or more no longer pulses the screen's colours and noise. Off = vanilla; " +
-                 "a change shows at the next area or change of security level.")]
-    [DefaultValue(false)]
-    [Display(Order = 4)]
-    public bool RemoveHighSecurityPulse { get; set; } = false;
 }

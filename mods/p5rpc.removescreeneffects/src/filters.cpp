@@ -56,20 +56,11 @@ const char NOISE_BLUR_CLASS_NAME[] =
 // would otherwise be skipped too. The filter draw runs every frame in a Palace.
 const uint64_t PALACE_RECENT_MS = 500;
 
-// Byte signature for the code that sets the alert pulse intensity (P5R.exe+0x10BE070 in the
-// Steam version). It loads the range ends 60 and 100 into `xmm1` and `xmm2`, converts the
-// security level to a float in `xmm0`, and calls the level mapping at `LEVEL_CALL_OFFSET`. After
-// that call, the code sets the intensity to 1 in the alert state; the hook leaves that case.
-const char* ALERT_INTENSITY_SIGNATURE =
-    "F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? 66 0F 6E C0 0F 5B C0 E8 ?? ?? ?? ?? 48 8B 8F "
-    "F8 00 00 00 0F 28 F0 E8 ?? ?? ?? ?? 84 C0 74 08 F3 0F 10 35";
-const int LEVEL_CALL_OFFSET = 0x17;
 const uint8_t CALL_OPCODE = 0xE8;        // x86 `call rel32`
 
 using SecurityEffectDrawFn = intptr_t(intptr_t task);
 using FlagCheckFn = bool(uint32_t flag);
 using NoiseBlurSubmitFn = intptr_t(const uint8_t* parameters);
-using MapLevelFn = float(float level, float low, float high);
 
 // The switches and counters below are atomic: the hooks read them on game threads, while the
 // settings code writes the switches from other threads.
@@ -81,9 +72,6 @@ std::atomic<int> skipped_security_effect_draws = 0;
 std::atomic<uint64_t> last_filter_draw_ms = 0;
 NoiseBlurSubmitFn* original_noise_blur = nullptr;
 std::atomic<int> skipped_noise_blurs = 0;
-
-MapLevelFn* original_map_level = nullptr;
-std::atomic<bool> is_alert_pulse_removed = false;
 
 
 int32_t read_security_level()
@@ -105,18 +93,6 @@ intptr_t on_security_effect_draw(intptr_t task)
         core::write_log("Removed the low security effect (shown once per session).");
     }
     return 0;
-}
-
-
-// `on_map_level` replaces the level mapping that sets the alert pulse intensity: the game maps
-// security levels 60 to 100 onto 0 to 1. With the switch on, it returns 0 and the pulse task
-// stops. The heartbeat sound and the rumble come from another task and stay.
-float on_map_level(float level, float low, float high)
-{
-    if (is_alert_pulse_removed) {
-        return 0.0f;
-    }
-    return original_map_level(level, low, high);
 }
 
 
@@ -198,50 +174,9 @@ void install_low_security_effect()
 }
 
 
-// `install_alert_pulse` points the level mapping call in the alert pulse code at `on_map_level`.
-// The call goes through a jump placed near it: a `call rel32` reaches only 2 GB, and the mod DLL
-// could load farther away from the game code.
-void install_alert_pulse()
-{
-    uint8_t* site = core::find_pattern(ALERT_INTENSITY_SIGNATURE);
-    if (site == nullptr) {
-        core::write_log("Could not find the alert pulse's intensity code (unsupported game "
-                        "version); the alert pulse stays.");
-        return;
-    }
-
-    // A match without a `call` at the offset would be other code, and patching it could crash
-    // the game.
-    uint8_t* level_call = &site[LEVEL_CALL_OFFSET];
-    if (*level_call != CALL_OPCODE) {
-        core::write_log("Alert pulse: the intensity code does not look as expected; it stays.");
-        return;
-    }
-
-    uint8_t* jump = core::place_jump_near(level_call, reinterpret_cast<void*>(on_map_level));
-    if (jump == nullptr) {
-        core::write_log("Alert pulse: no memory near the game code; it stays.");
-        return;
-    }
-
-    // The original target is read before `retarget_call` overwrites it.
-    original_map_level = reinterpret_cast<MapLevelFn*>(core::call_target(level_call));
-    core::retarget_call(level_call, jump);
-    core::write_log("Hooked the alert pulse's intensity at 0x%llX.", core::hex(site));
-}
-
-
 void set_low_security_effect_removed(bool is_removed)
 {
     is_low_security_effect_removed = is_removed;
-}
-
-
-// `set_alert_pulse_removed` switches the high security pulse removal on or off. A change shows
-// the next time the game sets the pulse intensity.
-void set_alert_pulse_removed(bool is_removed)
-{
-    is_alert_pulse_removed = is_removed;
 }
 
 }

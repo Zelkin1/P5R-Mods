@@ -2,9 +2,9 @@
 
 Removes screen filters: the radial blur that covers the screen while Joker sprints, and with it the washed-out
 colours; the blur and colour wash while the camera swings round (as when it recentres behind Joker); and, if wanted,
-the slow blue pulse of a low security level and the pulse of a high security level in Palaces. The white speed lines
-and the camera's FOV change stay exactly as they are. (Formerly "No Sprint Blur" and "Remove Screen Filters"; the mod's ID is still
-`p5rpc.nodashblur`.)
+the slow blue pulse of a low security level in Palaces. The white speed lines
+and the camera's FOV change stay exactly as they are. The mod was called "No Sprint Blur" and then "Remove Screen
+Filters", with the ID `p5rpc.nodashblur`.
 
 | Switch | Default | Effect |
 | --- | --- | --- |
@@ -12,12 +12,13 @@ and the camera's FOV change stay exactly as they are. (Formerly "No Sprint Blur"
 | Turning the camera | On | No blur, no colour wash while the camera swings round quickly, as when it recentres behind Joker. Off: vanilla. |
 | Leaping to a target point | Off | Also removes the blur of the short dash effect played when Joker leaps to a target point. Its white lines stay. |
 | Hide low security filter | Off | Below 60% security, the Palace security effect no longer tints the screen blue or pulses. Its yellow, orange and red tints from 60% stay. Off: vanilla. |
-| High security pulse | Off | A security level of 60% or more no longer pulses the screen's colours and noise. The alert pulse and heartbeat stay. |
 
 ## Install
 
-1. Download `p5rpc.nodashblur-<version>.zip` from the [Releases page](https://github.com/amarret/p5r-mods/releases)
-   and extract it into `Reloaded-II\Mods` (replace any older copy).
+1. Download `p5rpc.removescreeneffects-<version>.zip` from the [Releases page](https://github.com/amarret/p5r-mods/releases)
+   and extract it into `Reloaded-II\Mods` (replace any older copy). If you have the old `p5rpc.nodashblur` folder,
+   delete that mod in Reloaded-II first. Reloaded-II sees the new ID as another mod, so the switches start at their
+   defaults.
 2. In Reloaded-II, select Persona 5 Royal and tick **Remove Screen Effects**. It does not need other mods.
 3. Right-click the mod → **Configure Mod** to change the switches. Changes apply straight away, even while sprinting.
 
@@ -72,14 +73,6 @@ this table. With the switch on, it skips each noise blur of a post-effect object
 draws (that is, in a Palace). Out of the Palaces, the security level keeps the last Palace's value, so the mod does
 not skip it there. The noise blurs that the game code calls directly (events, fades, the Third Eye) are not touched.
 
-### High security pulse
-
-The screen effect task `fld_alert_eff` pulses a colour correction and a noise blur every two seconds, at an intensity
-from 0 to 1. The game sets that intensity in one place (`P5R.exe+0x10BE070`, in the Palaces outside safe rooms): the
-security level mapped from 60% (0) to 100% (1), or 1 in the alert state. The mod points the level's call at a small
-routine: with the switch on, the level gives 0. The alert state, the heartbeat sound and the controller rumble are
-not touched. A change shows the next time the game sets the intensity (another area, or a change of security level).
-
 ## Notes
 
 - v1.2.0 (the camera-turn blur) is not yet tested in game.
@@ -91,14 +84,15 @@ not touched. A change shows the next time the game sets the intensity (another a
 - 2.2.2 removes the task log (`screenfilters-log.txt` and the hook on the engine's task creation).
 - The "Slow bluish filter" switch of 1.6.0 to 2.0.0 hooked the field's color filter (`field/FILTER.FLD`). In the
   in-game test, that filter never drew in the Palaces, and the switch did nothing.
-- "High security pulse" works in game.
+- 2.3.0 removes the "High security pulse" switch, which did not work in game. It set the intensity of the alert
+  pulse (`fld_alert_eff`) to 0.
 - v1.0.0 only handled the target-point leap effect, which is why it did nothing while sprinting.
 - If a game update moves the code, the log says which part could not be found and that blur simply stays.
 
 ## Rebuilding
 
 The code is in `src`: `blur.cpp` removes the sprint, camera-turn and leap blurs, and `filters.cpp` removes the low
-security effect and the high security pulse. To build all the mods, run these commands from the repository root (the
+security effect. To build all the mods, run these commands from the repository root (the
 [root README](../../README.md) lists the tools):
 
 ```
@@ -106,4 +100,4 @@ C:\msys64\ucrt64\bin\cmake.exe --preset default
 C:\msys64\ucrt64\bin\cmake.exe --build --preset default
 ```
 
-The output goes to `dist\p5rpc.nodashblur`.
+The output goes to `dist\p5rpc.removescreeneffects`.

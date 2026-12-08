@@ -69,7 +69,7 @@ add_mod(p5rpc.quietregen)
 add_mod(p5rpc.setpalacesecurity)
 add_mod(p5rpc.quietnavigator)
 add_mod(p5rpc.confidanttoggles)
-add_mod(p5rpc.nodashblur)
+add_mod(p5rpc.removescreeneffects)
 add_mod(p5rpc.performancefix LIBRARIES d3d11 winmm ntdll)
 
 # WHY: the NVIDIA DLSS SDK may not be redistributed in the repository; the mod builds only when
