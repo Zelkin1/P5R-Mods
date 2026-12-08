@@ -6,8 +6,8 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 | Mod | Version | What it does |
 | --- | --- | --- |
 | [Confidant Ability & Showtime Toggles](mods/p5rpc.confidanttoggles) | 2.0.0 | An on/off switch for every confidant ability and Showtime, plus Futaba's All-Out Attack takeover. |
-| [Quiet Navigator (Battle)](mods/p5rpc.quietnavigator) | 2.0.0 | Silences all or individual navigators for different battle line categories. |
-| [No Sprint Blur](mods/p5rpc.nodashblur) | 2.0.0 | Removes the ugly motion blur while sprinting, recentering the camera, and using the grappling hook. |
+| [Quiet Navigator (Battle)](mods/p5rpc.quietnavigator) | 2.1.0 | Silences all or individual navigators for different battle line categories. |
+| [No Sprint Blur](mods/p5rpc.nodashblur) | 2.2.2 | Removes the ugly motion blur while sprinting, recentering the camera, and using the grappling hook. Can also remove the slow blue pulse of a low Palace security level. |
 | [Quiet Turn-Start Recovery](mods/p5rpc.quietregen) | 2.0.0 | Silences the sound played when HP/SP is restored at the start of a turn by abilities (Regenerate, Invigorate...) or accessories. |
 | [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions and smooths fast-travel animations. |
 | [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. Probably a bit buggy. |
