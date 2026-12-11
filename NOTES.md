@@ -66,6 +66,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 | p5rpc.performancefix | 0.8.0 | |
 | p5rpc.perfprobe | 0.17.1 | local only; `.gitignore` with `*` in its folder |
 | p5rpc.dlss | 0.2.0 | built only when `third_party/dlss/include/nvsdk_ngx.h` exists |
+| p5rpc.noambushadvantage | 1.0.3 | new; not in a release zip yet |
 
 #### Confidant toggles (`p5rpc.confidanttoggles`)
 
@@ -77,6 +78,16 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - Slot map, message groups and the embedded message files: `mods/p5rpc.quietnavigator/reverse-engineering.md`.
 - RB weakness hints (`SilenceWeaknessHints`, default off): matched by message index 442-457, not by a replaced slot.
   - Slots 29-39 queue only these messages; they are called only from the battle UI handler 0x140a985a0.
+
+#### No Ambush Advantage (`p5rpc.noambushadvantage`; `RemoveAmbushAdvantage`)
+
+- User choice: only the player's ambush becomes normal; enemy ambush and forced advantages stay vanilla.
+- Findings: `mods/p5rpc.noambushadvantage/reverse-engineering.md`.
+- Works in game (1.0.2, user report): player ambush → normal battle; enemy ambush vanilla.
+- Fix: request start type 2 → 0 during the battle setup 0x14090C790; restored after the call.
+  - Start types from the test logs: 2 = player ambush (encounter 54), 1 = enemy ambush (encounter 76).
+- Another installed mod hooks the setup start (first bytes `E9 A3 3A`); the signature uses body bytes at +0x1D.
+- 1.0.3 removes the TEMP `[test]` logs.
 
 #### Remove Screen Effects (`p5rpc.removescreeneffects`)
 
@@ -195,9 +206,16 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - Game pause = `task_profiler::frame_start` older than 1 s; counted against a candidate only while it is hidden.
 - Freeze pass: 2 s frozen, 2 s running, captures every 200 ms; blue swing = range of whole-screen (G + B) / 2 - R per phase.
   - Harness: fake pulse driver frozen: swing 8.00 -> 0.00; control 8.50 / 8.50.
+- 0.18.0: also brightness swing, (R + G + B) / 3, and saturation swing, mean per-cell max - min channel; for the grey pulse.
+  - Harness, fake red flash fading to grey on a colored screen, 5 s cycle: saturation swing 15.0 -> 0.00 frozen; others >= 14.
+  - Brightness swing changes only during the flash; windows that miss it give 0 by chance; use the saturation swing.
 
 ## Removed
 
 - p5rpc.effects (shader effects): deleted from the repository; its installed copy is still in `Reloaded-II\Mods`.
 - Remove Screen Effects "High security pulse" (`RemoveHighSecurityPulse`): removed in 1.3.0; user: not working.
+- Remove Screen Effects "Hide high security filter" (`RemoveHighSecurityEffect`, 1.4.0 work): dropped, user decision.
+  - Red flash = colour correction of `fld_alert_eff` (update 0x1410D8FF0, call 0x1410D9348); values +0x10-0x18 = tint.
+  - Grey: post-effect object noise blur from 60%, and some grey with the flash; tests never isolated it.
+  - Many user tests ran with the switch off; check the switch states in the log before reading results.
   - Method: retargeted the level-mapping call 0x17 after the signature match at 0x1410BE143; `fld_alert_eff` intensity 0.

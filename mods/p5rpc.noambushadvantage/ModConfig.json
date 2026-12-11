@@ -1,0 +1,22 @@
+{
+  "ModId": "p5rpc.noambushadvantage",
+  "ModName": "No Ambush Advantage",
+  "ModAuthor": "Zelkin",
+  "ModVersion": "1.0.3",
+  "ModDescription": "When you ambush a Shadow, the battle starts as a normal battle instead of with the advantage. Enemy ambushes stay as they are.",
+  "ModDll": "p5rpc.noambushadvantage.dll",
+  "ModR2RManagedDll32": "x86/p5rpc.noambushadvantage.dll",
+  "ModR2RManagedDll64": "x64/p5rpc.noambushadvantage.dll",
+  "ModNativeDll32": "",
+  "ModNativeDll64": "",
+  "IsLibrary": false,
+  "ReleaseMetadataFileName": "p5rpc.noambushadvantage.ReleaseMetadata.json",
+  "PluginData": {},
+  "IsUniversalMod": false,
+  "ModDependencies": [],
+  "OptionalDependencies": [],
+  "SupportedAppId": [
+    "p5r.exe"
+  ],
+  "ProjectUrl": ""
+}
