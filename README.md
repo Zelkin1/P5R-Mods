@@ -23,14 +23,14 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 
 ## Source code and building
 
-Each mod changes the game with C++ code. A small C# part, the same in every mod, lets Reloaded-II load the mod
-and sends its settings to the C++ part.
+The code is written in C++. A small C# code, the same in every mod, lets Reloaded-II load the mod
+and sends its settings to the C++ code.
 
 | Folder | Contents |
 | --- | --- |
-| `mods/<mod id>/src` | The mod's C++ code. It builds into `<mod id>.native.dll`. |
+| `mods/<mod id>/src` | The mod's code. It builds into `<mod id>.native.dll`. |
 | `mods/<mod id>` | `Config.cs` (the settings that Reloaded-II shows), `ModConfig.json` and the README. |
-| `core` | C++ code that all mods share: hooks, byte-signature search, code patches, the log and the settings reader. |
+| `core` | Code that all mods share: hooks, byte-signature search, code patches, the log and the settings reader. |
 | `shim` | The shared C# part. It loads `<mod id>.native.dll` and sends the settings to it as JSON. |
 | `third_party/minhook` | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4, the hooking library. |
 | `third_party/dlss` | The NVIDIA DLSS SDK files that P5R DLSS needs. They are not in the repository; the [P5R DLSS README](mods/p5rpc.dlss/README.md) tells how to get them. |
@@ -39,7 +39,7 @@ To build the mods, you need these tools:
 
 - [MSYS2](https://www.msys2.org/), installed in `C:\msys64`, with the UCRT64 packages `mingw-w64-ucrt-x86_64-gcc`,
   `mingw-w64-ucrt-x86_64-cmake` and `mingw-w64-ucrt-x86_64-ninja`.
-- The .NET 9 SDK, for the C# part.
+- The .NET 9 SDK for the C# parts.
 
 Run these two commands from the repository root:
 
