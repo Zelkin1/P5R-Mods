@@ -9,49 +9,47 @@
 namespace {
 
 // The switch that removes the low security effect, and the suspend state.
-bool is_low_security_effect_removed = false;
-bool is_suspended = false;
+constinit bool IsLowSecurityEffectRemoved = false;
+constinit bool IsSuspended = false;
 
-}
+}        // --------------------- END namespace ---------------------
 
 
 // `mod::start` applies the first settings, and installs the blur and filter hooks. Each hook that
 // cannot be installed leaves its effect vanilla, and the log says why.
-void mod::start(const core::Settings& settings)
-{
-    mod::apply_settings(settings);
+void mod::start(const core::Settings &Config) {
+    mod::applySettings(Config);
 
     blur::install();
-    filters::install_low_security_effect();
+    filters::installLowSecurityEffect();
 }
 
 
-// `mod::apply_settings` passes the four switches saved in the Reloaded-II configuration window to
+// `mod::applySettings` passes the four switches saved in the Reloaded-II configuration window to
 // the blur and filter hooks, even while the game runs, and logs them.
-void mod::apply_settings(const core::Settings& settings)
-{
-    bool is_sprint_removed = settings.get_bool("RemoveSprintBlur");
-    bool is_turn_removed = settings.get_bool("RemoveTurnBlur");
-    bool is_leap_removed = settings.get_bool("RemoveTargetLeapBlur");
-    is_low_security_effect_removed = settings.get_bool("RemoveLowSecurityEffect");
+void mod::applySettings(const core::Settings &Config) {
+    bool is_sprint_removed = core::getBool(Config, "RemoveSprintBlur");
+    bool is_turn_removed = core::getBool(Config, "RemoveTurnBlur");
+    bool is_leap_removed = core::getBool(Config, "RemoveTargetLeapBlur");
+    IsLowSecurityEffectRemoved = core::getBool(Config, "RemoveLowSecurityEffect");
 
-    blur::set_removed(is_sprint_removed, is_turn_removed, is_leap_removed);
-    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
-    core::write_log("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Low "
-                    "security effect: %s.", is_sprint_removed ? "removed" : "vanilla",
-                    is_turn_removed ? "removed" : "vanilla",
-                    is_leap_removed ? "removed" : "vanilla",
-                    is_low_security_effect_removed ? "removed" : "vanilla");
+    blur::setRemoved(is_sprint_removed, is_turn_removed, is_leap_removed);
+    filters::setLowSecurityEffectRemoved(IsLowSecurityEffectRemoved && !IsSuspended);
+    core::writeLog("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Low "
+                   "security effect: %s.",
+                   is_sprint_removed ? "removed" : "vanilla",
+                   is_turn_removed ? "removed" : "vanilla",
+                   is_leap_removed ? "removed" : "vanilla",
+                   IsLowSecurityEffectRemoved ? "removed" : "vanilla");
 }
 
 
-// `mod::set_suspended` restores the vanilla effects while the mod loader suspends the mod: it
+// `mod::setSuspended` restores the vanilla effects while the mod loader suspends the mod: it
 // clears the low security switch of the filter hooks and switches the hooks off.
-void mod::set_suspended(bool is_suspended_now)
-{
-    // The noise blur hook replaces a class table entry, which `core::set_hooks_enabled` cannot
+void mod::setSuspended(bool is_suspended_now) {
+    // The noise blur hook replaces a class table entry, which `core::setHooksEnabled` cannot
     // switch off; only the cleared switch restores that blur.
-    is_suspended = is_suspended_now;
-    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
-    core::set_hooks_enabled(!is_suspended_now);
+    IsSuspended = is_suspended_now;
+    filters::setLowSecurityEffectRemoved(IsLowSecurityEffectRemoved && !IsSuspended);
+    core::setHooksEnabled(!is_suspended_now);
 }

@@ -8,18 +8,18 @@ entry points that a function installs as hooks or calls. A helper shows its call
 first place.
 
 ```
-core/mod_main.cpp -- mod::start, mod::apply_settings, mod::set_suspended --> mod.cpp   (from outside the folder)
-mod.cpp -- set_hooks_enabled, create_hook, find_pattern, read_at, bytes_match, write_log, hex, Settings::get_bool --> core/
-includes: mod.cpp -> core/hook.h, core/image.h, core/log.h, core/mod_main.h
+core/mod_main.cpp -- mod::start, mod::applySettings, mod::setSuspended --> mod.cpp   (from outside the folder)
+mod.cpp -- setHooksEnabled, createHook, findPattern, bytesMatch, writeLog, hex, getBool --> core/
+includes: game.h -> core/image.h
+includes: mod.cpp -> core/hook.h, core/image.h, core/log.h, core/mod_main.h, game.h
 ```
 
 ## mod.cpp: removes the first-turn advantage of a player ambush
 
 ```
-on_setup_battle: is_advantage_removed, original_setup_battle -- read_at (core), write_log (core)
-  `-- write_start_type
-mod::start: original_setup_battle -- find_pattern (core), bytes_match (core), write_log (core), create_hook (core), set_hooks_enabled (core), hex (core)
-  (installs or calls mod::apply_settings, on_setup_battle)
-mod::apply_settings: is_advantage_removed -- Settings::get_bool (core), write_log (core)
-mod::set_suspended -- set_hooks_enabled (core)
+onSetupBattle: IsAdvantageRemoved, Orig -- writeLog (core)
+mod::start: Orig -- findPattern (core), bytesMatch (core), writeLog (core), createHook (core), setHooksEnabled (core), hex (core)
+  (installs or calls mod::applySettings, onSetupBattle)
+mod::applySettings: IsAdvantageRemoved -- getBool (core), writeLog (core)
+mod::setSuspended -- setHooksEnabled (core)
 ```

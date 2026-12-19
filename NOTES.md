@@ -16,6 +16,11 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
   - They are copied by a POST_BUILD step of `p5rpc.dlss.native`.
 - `mods/<id>/src/STRUCTURE.md`: map of the files, calls, file variables and includes of each mod.
   - Drafted by a scratch script that parses the C++ files; `.S` thunk links added by hand.
+- `mods/<id>/src/game.h`: the game facts of a mod in `namespace game`, without comments; one entry each in `game.md`.
+  - Facts: signatures (`*_signature`), offsets, game values, function types (`*Function`), game structs, typed wrappers.
+- `.clang-format` at the root = copy of the user's template; run `clang-format -i` on all C++ files after edits.
+  - Adds `PenaltyReturnTypeOnItsOwnLine: 1000`, so that a long header breaks between parameters.
+- C library calls are written `std::memcpy` and so on; `strnlen` is POSIX and stays unqualified.
 - Set Palace Security: one source file, `security_level.cpp`; `mod.cpp` and `security_level.h` merged into it.
 
 ### Offline checks (`tests/install_check`)
@@ -40,21 +45,21 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 ## Shim and native contract
 
 - `shim/Startup.cs`: loads `<id>.native.dll` from the mod folder; exports `mod_start`, `mod_apply_settings`, `mod_set_suspended`.
-- `mod_start(ModHost*, settings_json)`: `ModHost` = size, log writer, mod folder; returns false = mod stays vanilla.
+- `mod_start(core::ModHost*, settings_json)`: `ModHost` = size, log writer, mod folder; false = the mod is not started.
 - Settings: the `Config` object serialized to UTF-8 JSON with Reloaded's serializer options; read by `core::Settings`.
-  - `core::Settings` is a flat parser: `get_bool`, `get_int`; no nesting.
+  - `core::parseSettings` is a flat parser; `core::getBool(Config, name)`, `core::getInt`; no nesting.
 - `mod_start` runs at `OnModLoaderInitialized`, the point where Reloaded's start-up scanner runs.
   - Other mods' hooks may already be in the game code; signatures must allow for that.
 - Config changes call `mod_apply_settings`; Suspend/Resume call `mod_set_suspended`; `CanUnload` = false.
-- Log lines get the `[<id>] ` prefix in the shim; `core::write_log` (2048-byte buffer) or `core::write_log_text` (any length).
-- `core::mirror_log(name, title)` copies log lines to a file in the mod folder.
+- Log lines get the `[<id>] ` prefix in the shim; `core::writeLog` (2048-byte buffer) or `core::writeLogText` (any length).
+- `core::mirrorLog(name, title)` copies log lines to a file in the mod folder.
 
 ## Shared C++ code (`core/`)
 
-- `hook.h`: MinHook wrappers `create_hook`, `enable_hook`, `set_hooks_enabled`.
-- `image.h`: `find_pattern`, a Boyer-Moore-Horspool search over the whole P5R.exe image.
-- `memory.h`: `allocate_near` = bump allocator over 64 KB RWX blocks within ±0x60000000 of a site.
-  - `place_jump_near` writes a 14-byte `FF 25` absolute jump; `retarget_call` rewrites a rel32; `write_code`, `exchange_pointer`.
+- `hook.h`: MinHook wrappers `createHook`, `enableHook`, `setHooksEnabled`.
+- `image.h`: `findPattern`, a Boyer-Moore-Horspool search over the whole P5R.exe image.
+- `memory.h`: `allocateNear` = bump allocator over 64 KB RWX blocks within ±0x60000000 of a site.
+  - `placeJumpNear` writes a 14-byte `FF 25` absolute jump; `retargetCall` rewrites a rel32; `writeCode`, `exchangePointer`.
 - Assembly thunks: GNU as, Intel syntax, `.S` files in a mod's `src`; they pass the caller's registers to C++.
 
 ## Mods
@@ -74,6 +79,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 #### Confidant toggles (`p5rpc.confidanttoggles`)
 
 - `gen_config.py` was changed to also write `src/switches.h`, but not re-run: `INIT/CMM.BIN` is not on this PC.
+  - It writes the tables in `namespace switches`, in the current `switches.h` layout.
   - TODO: confirm that a re-run gives the same `Config.cs` and `switches.h`.
 
 #### Quiet Navigator (`p5rpc.quietnavigator`)
@@ -179,7 +185,7 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
   - `nvngx_dlss.dll` 310.9.16; SHA-256 D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E.
 - Luma license: custom MIT; reuse must name the authors or project; `LICENSE-Luma.txt` ships with the mod.
 - Globals holding Direct3D objects are leaked on purpose; their static destructors gave exit code 0x87A at exit.
-- On this PC the NVIDIA app's DLSS override is on; NGX loads 310.9.16 from `C:\ProgramData\NVIDIA\NGX\models\dlss`.
+- On this PC the NVIDIA app's DLSS override is on; NGX loads 310.9.16 from `c:\ProgramData\NVIDIA\NGX\models\dlss`.
 - Offline frame check passes: DLAA at 1280x720 and 640x360 to 1280x720.
 - GCC's `-Wmissing-field-initializers` rejects partial designated initializers of SDK structs.
   - The 30-field `NVSDK_NGX_D3D11_DLSS_Eval_Params` is therefore filled by field assignments.
@@ -191,27 +197,13 @@ Find a section: Grep `^#{2,5} ` for the outline, then Read that section.
 - Copies and `FinishCommandList` are timed even when "Map one frame's render passes" is on.
 - Pass-map-only D3D hooks are installed only with that switch on: device slots 33, 34, 50, 53, 8, 57, 41.
 - `mod_start` takes about 1.2 s in the offline check; mostly `D3D11CreateDevice` and the call-site scan.
-- The report is written on a detached thread; `report_mutex` keeps reports in order.
-
-##### Automatic effect finder (`AutoFindEffect`, default on)
-
-- Method and output: probe README, "Automatic effect finder"; code in `src/auto_finder.cpp`.
-- Runs at the game's present on the render thread; back buffer copied to a staging texture, mapped with DO_NOT_WAIT.
-- Window title set on a detached thread; SetWindowTextW from the render thread could deadlock.
-- Offline harness (scratchpad `auto_finder_test`): D3D11 swap chain, fake task names, clear colors.
-  - Fake cyan task found: change 14.2, pulse spread 2.9 -> 0.0; dropped noise blur: R -12.3; control noise about 1.2.
-  - Stall task logged as stopped frames after 3 attempts; RGBA8 and BGRA8 back buffers both give the same numbers.
-  - 0.16.1: a 3 s pause of the fake task updates restarts the attempt; not counted against the candidate.
-- Game pause = `task_profiler::frame_start` older than 1 s; counted against a candidate only while it is hidden.
-- Freeze pass: 2 s frozen, 2 s running, captures every 200 ms; blue swing = range of whole-screen (G + B) / 2 - R per phase.
-  - Harness: fake pulse driver frozen: swing 8.00 -> 0.00; control 8.50 / 8.50.
-- 0.18.0: also brightness swing, (R + G + B) / 3, and saturation swing, mean per-cell max - min channel; for the grey pulse.
-  - Harness, fake red flash fading to grey on a colored screen, 5 s cycle: saturation swing 15.0 -> 0.00 frozen; others >= 14.
-  - Brightness swing changes only during the flash; windows that miss it give 0 by chance; use the saturation swing.
+- The report is written on a detached thread; `ReportMutex` keeps reports in order.
+- `probe.h`: shared types and the timing and text helpers of `probe.cpp`, all in `probe::`.
 
 ## Removed
 
 - p5rpc.effects (shader effects): deleted from the repository; its installed copy is still in `Reloaded-II\Mods`.
+- Performance Probe "Automatic effect finder" (`AutoFindEffect`) and the transition trace: deleted, user decision.
 - Remove Screen Effects "High security pulse" (`RemoveHighSecurityPulse`): removed in 1.3.0; user: not working.
 - Remove Screen Effects "Hide high security filter" (`RemoveHighSecurityEffect`, 1.4.0 work): dropped, user decision.
   - Red flash = colour correction of `fld_alert_eff` (update 0x1410D8FF0, call 0x1410D9348); values +0x10-0x18 = tint.

@@ -1,0 +1,32 @@
+# clang-format settings for C and C++ projects, which apply the layout rules of
+# ~/.claude/rules/code-style.md and cpp-style.md. Copy this file to the root of a new project.
+# Each clang-format version can lay out the same code differently, so that a project pins one.
+BasedOnStyle: LLVM
+IndentWidth: 4
+# Lines stay under 100 characters (code-style.md, "Code readability").
+ColumnLimit: 99
+# A function header that does not fit on one line gets one parameter per line, aligned with the
+# first one. Without the second setting, LLVM puts all parameters on one continuation line.
+BinPackParameters: OnePerLine
+AllowAllParametersOfDeclarationOnNextLine: false
+# A long header breaks between its parameters, not after the return type.
+PenaltyReturnTypeOnItsOwnLine: 1000
+# Two blank lines separate functions (code-comments skill, "Formatting and exclusions").
+MaxEmptyLinesToKeep: 2
+# The body of a function, `if`, `for`, or `while` goes on its own line, even when it is short.
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+# Includes stay in the order in which they are written.
+SortIncludes: Never
+# Comments longer than the column limit are wrapped.
+ReflowComments: Always
+# A comment at the end of a code line starts 8 spaces after the code.
+SpacesBeforeTrailingComments: 8
+# `#define` lines are not formatted: clang-format would split a `#define` with a long trailing
+# comment over two lines. A new `#define` line must be kept under 100 characters by hand.
+SkipMacroDefinitionBody: true
+# The comment that closes a namespace is written by hand (cpp-style.md, "Names and visibility").
+FixNamespaceComments: false

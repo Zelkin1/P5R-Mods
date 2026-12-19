@@ -2,7 +2,7 @@
 
 // The three fixes of the mod. Each has an `install` function that finds and patches the game code
 // once at start-up, an `apply` function that switches the fix on or off at any time, and a
-// `log_progress` function that the progress log thread calls to log new counts. `apply` logs the
+// `logProgress` function that the progress log thread calls to log new counts. `apply` logs the
 // new state when the fix is installed. Failures are logged, and the game then keeps its vanilla
 // behavior for that fix.
 
@@ -17,7 +17,7 @@ namespace uploads {
 // `is_trim_on` switches the trimmed uploads, and `is_small_on` the small companion buffers.
 void apply(bool is_trim_on, bool is_small_on);
 
-void log_progress();
+void logProgress();
 
 }
 
@@ -27,7 +27,7 @@ namespace loading {
 
 void install();
 void apply(bool is_on);
-void log_progress();
+void logProgress();
 
 }
 
@@ -37,6 +37,6 @@ namespace map_travel {
 
 void install();
 void apply(bool is_on);
-void log_progress();
+void logProgress();
 
 }

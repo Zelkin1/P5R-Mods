@@ -8,52 +8,52 @@ entry points that a function installs as hooks or calls. A helper shows its call
 first place.
 
 ```
-core/mod_main.cpp -- mod::start, mod::apply_settings, mod::set_suspended --> mod.cpp   (from outside the folder)
-mod.cpp -- blur::install, blur::set_removed --> blur.cpp
-mod.cpp -- filters::install_low_security_effect, filters::set_low_security_effect_removed --> filters.cpp
-blur.cpp -- enable_hook, create_hook, find_pattern, call_target, write_log, hex --> core/
-filters.cpp -- enable_hook, create_hook, find_pattern, bytes_match, read_i32, image_address, call_target, rip_target, read_at, write_log, hex, exchange_pointer --> core/
-mod.cpp -- set_hooks_enabled, write_log, Settings::get_bool --> core/
-includes: blur.cpp -> core/hook.h, core/image.h, core/log.h, screen_filters.h
-includes: filters.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, screen_filters.h
+core/mod_main.cpp -- mod::start, mod::applySettings, mod::setSuspended --> mod.cpp   (from outside the folder)
+mod.cpp -- blur::install, blur::setRemoved --> blur.cpp
+mod.cpp -- filters::installLowSecurityEffect, filters::setLowSecurityEffectRemoved --> filters.cpp
+blur.cpp -- enableHook, createHook, findPattern, callTarget, writeLog, hex --> core/
+filters.cpp -- enableHook, createHook, findPattern, bytesMatch, readI32, imageAddress, callTarget, ripTarget, readAt, writeLog, hex, exchangePointer --> core/
+mod.cpp -- setHooksEnabled, writeLog, getBool --> core/
+includes: blur.cpp -> core/hook.h, core/image.h, core/log.h, game.h, screen_filters.h
+includes: filters.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, game.h, screen_filters.h
 includes: mod.cpp -> core/hook.h, core/log.h, core/mod_main.h, screen_filters.h
 ```
 
 ## blur.cpp: drops the sprint, camera-turn, and leap radial blurs
 
 ```
-on_camera_speed_effect: running_source, original_camera_speed_effect
-on_dash_filter_update: running_source, original_dash_filter_update
-on_submit_radial_blur: running_source, is_sprint_blur_removed, dropped_sprint, is_leap_blur_removed, dropped_leap, original_submit_radial_blur -- write_log (core)
-on_submit_turn_blur: running_source, is_turn_blur_removed, dropped_turn, original_submit_turn_blur -- write_log (core)
-install: original_submit_radial_blur, original_submit_turn_blur, original_camera_speed_effect, original_dash_filter_update -- create_hook (core), enable_hook (core), write_log (core), hex (core)
-  |-- find_usable_effects -- find_pattern (core), write_log (core), call_target (core), hex (core)
-  |   |-- find_with_offset -- find_pattern (core)
-  |   `-- is_inside
-  `-- find_turn_blur -- write_log (core), hex (core), call_target (core)
-      |-- find_with_offset
-      `-- is_inside
-  (installs or calls on_submit_radial_blur, on_submit_turn_blur, on_camera_speed_effect, on_dash_filter_update)
-set_removed: is_sprint_blur_removed, is_turn_blur_removed, is_leap_blur_removed
+onCameraSpeedEffect: RunningSource, Orig
+onDashFilterUpdate: RunningSource, Orig
+onSubmitRadialBlur: RunningSource, IsSprintBlurRemoved, DroppedSprint, IsLeapBlurRemoved, DroppedLeap, Orig -- writeLog (core)
+onSubmitTurnBlur: RunningSource, IsTurnBlurRemoved, DroppedTurn, Orig -- writeLog (core)
+install: Orig -- createHook (core), enableHook (core), writeLog (core), hex (core)
+  |-- findUsableEffects -- findPattern (core), writeLog (core), callTarget (core), hex (core)
+  |   |-- findWithOffset -- findPattern (core)
+  |   `-- isInside
+  `-- findTurnBlur -- writeLog (core), hex (core), callTarget (core)
+      |-- findWithOffset
+      `-- isInside
+  (installs or calls onSubmitRadialBlur, onSubmitTurnBlur, onCameraSpeedEffect, onDashFilterUpdate)
+setRemoved: IsSprintBlurRemoved, IsTurnBlurRemoved, IsLeapBlurRemoved
 ```
 
 ## filters.cpp: skips the low security filter and its noise blur
 
 ```
-on_security_effect_draw: last_filter_draw_ms, check_flag, is_low_security_effect_removed, original_security_effect_draw, skipped_security_effect_draws -- write_log (core)
-  `-- read_security_level
-on_noise_blur: last_filter_draw_ms, check_flag, is_low_security_effect_removed, original_noise_blur, skipped_noise_blurs -- write_log (core)
-  `-- read_security_level
-install_low_security_effect: check_flag, original_security_effect_draw, original_noise_blur -- find_pattern (core), write_log (core), bytes_match (core), read_i32 (core), image_address (core), call_target (core), create_hook (core), enable_hook (core), hex (core), rip_target (core), read_at (core), exchange_pointer (core)
-  (installs or calls on_security_effect_draw, on_noise_blur)
-set_low_security_effect_removed: is_low_security_effect_removed
+onSecurityEffectDraw: LastFilterDrawMs, checkFlag, SecurityCounts, IsLowSecurityEffectRemoved, Orig, SkippedSecurityEffectDraws -- writeLog (core)
+  `-- readSecurityLevel
+onNoiseBlur: LastFilterDrawMs, checkFlag, SecurityCounts, IsLowSecurityEffectRemoved, Orig, SkippedNoiseBlurs -- writeLog (core)
+  `-- readSecurityLevel
+installLowSecurityEffect: SecurityCounts, checkFlag, Orig -- findPattern (core), writeLog (core), bytesMatch (core), readI32 (core), imageAddress (core), callTarget (core), createHook (core), enableHook (core), hex (core), ripTarget (core), readAt (core), exchangePointer (core)
+  (installs or calls onSecurityEffectDraw, onNoiseBlur)
+setLowSecurityEffectRemoved: IsLowSecurityEffectRemoved
 ```
 
 ## mod.cpp: reads the settings and switches the blur and filter removals
 
 ```
-mod::start -- blur::install (blur.cpp), filters::install_low_security_effect (filters.cpp)
-  (installs or calls mod::apply_settings)
-mod::apply_settings: is_low_security_effect_removed, is_suspended -- Settings::get_bool (core), blur::set_removed (blur.cpp), filters::set_low_security_effect_removed (filters.cpp), write_log (core)
-mod::set_suspended: is_suspended, is_low_security_effect_removed -- filters::set_low_security_effect_removed (filters.cpp), set_hooks_enabled (core)
+mod::start -- blur::install (blur.cpp), filters::installLowSecurityEffect (filters.cpp)
+  (installs or calls mod::applySettings)
+mod::applySettings: IsLowSecurityEffectRemoved, IsSuspended -- getBool (core), blur::setRemoved (blur.cpp), filters::setLowSecurityEffectRemoved (filters.cpp), writeLog (core)
+mod::setSuspended: IsSuspended, IsLowSecurityEffectRemoved -- filters::setLowSecurityEffectRemoved (filters.cpp), setHooksEnabled (core)
 ```

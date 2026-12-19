@@ -9,84 +9,78 @@ namespace core {
 
 namespace {
 
-// A `rel32` displacement reaches 2 GB either way. The 1.5 GB limit leaves a margin for the
-// block size and the instruction length.
-const int64_t NEAR_RANGE = 0x60000000;
-const uintptr_t GRANULE_MASK = 0xFFFF;              // VirtualAlloc places blocks on 64 KB steps
-const size_t BLOCK_SIZE = 0x10000;                  // one 64 KB allocation step
-const size_t ALLOCATION_ALIGNMENT = 16;
-const uintptr_t LOWEST_ADDRESS = 0x10000;           // Windows never maps the first 64 KB
+// 1.5 GB: the 2 GB reach of a `rel32` jump, minus a margin for the block size.
+constexpr int64_t near_range = 0x60000000;
+constexpr uintptr_t granule_mask = 0xFFFF;        // VirtualAlloc places blocks on 64 KB steps
+constexpr size_t block_size = 0x10000;            // one 64 KB allocation step
+constexpr size_t allocation_alignment = 16;
+constexpr uintptr_t lowest_address = 0x10000;        // Windows never maps the first 64 KB
 
-// `allocate_near` hands out pieces of `near_block` in order, and `near_block_used` counts the
-// bytes handed out. A block is never freed, even after `allocate_near` moves to a new one.
-uint8_t* near_block = nullptr;
-size_t near_block_used = 0;
+// Bytes handed out from the current near block, and that block; blocks are never freed.
+constinit size_t NearBlockUsed = 0;
+constinit uint8_t *NearBlock = nullptr;
 
 
-// `compute_distance` returns the absolute difference between two addresses.
-int64_t compute_distance(uintptr_t first, uintptr_t second)
-{
+// `computeDistance` returns the absolute difference between two addresses.
+int64_t computeDistance(uintptr_t first, uintptr_t second) {
     int64_t difference = static_cast<int64_t>(first - second);
     return difference < 0 ? -difference : difference;
 }
 
 
-// `is_within_reach` tells whether a `rel32` jump or call at `site` can reach `address`.
-bool is_within_reach(const uint8_t* site, uintptr_t address)
-{
-    return compute_distance(address, reinterpret_cast<uintptr_t>(site)) < NEAR_RANGE;
+// `isWithinReach` tells whether a `rel32` jump or call at `site` can reach `address`.
+bool isWithinReach(const uint8_t *site, uintptr_t address) {
+    return computeDistance(address, reinterpret_cast<uintptr_t>(site)) < near_range;
 }
 
 
-// `try_allocate_in` commits one executable block inside the free `region`, at its low end
-// when the search goes upward and at its high end otherwise. This end is the one closest to
-// `site`. It returns null when the block does not fit or is out of reach.
-uint8_t* try_allocate_in(const MEMORY_BASIC_INFORMATION& region, const uint8_t* site,
-                         bool is_upward)
-{
-    uintptr_t region_start = reinterpret_cast<uintptr_t>(region.BaseAddress);
-    uintptr_t region_end = region_start + region.RegionSize;
+// `tryAllocateIn` commits an executable block at the end of the free `Region` nearest `site`,
+// or returns null when the block does not fit or is out of reach.
+uint8_t *tryAllocateIn(const MEMORY_BASIC_INFORMATION &Region,
+                       const uint8_t *site,
+                       bool is_upward) {
+
+    uintptr_t region_start = reinterpret_cast<uintptr_t>(Region.BaseAddress);
+    uintptr_t region_end = region_start + Region.RegionSize;
     uintptr_t candidate;
     if (is_upward) {
-        candidate = (region_start + GRANULE_MASK) & ~GRANULE_MASK;
+        candidate = (region_start + granule_mask) & ~granule_mask;
     } else {
-        candidate = (region_end - BLOCK_SIZE) & ~GRANULE_MASK;
+        candidate = (region_end - block_size) & ~granule_mask;
     }
-    bool fits = candidate >= region_start && candidate + BLOCK_SIZE <= region_end;
-    if (!fits || !is_within_reach(site, candidate)) {
+    bool fits = candidate >= region_start && candidate + block_size <= region_end;
+    if (!fits || !isWithinReach(site, candidate)) {
         return nullptr;
     }
 
-    void* block = VirtualAlloc(reinterpret_cast<void*>(candidate), BLOCK_SIZE,
+    void *block = VirtualAlloc(reinterpret_cast<void *>(candidate), block_size,
                                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    return static_cast<uint8_t*>(block);
+    return static_cast<uint8_t *>(block);
 }
 
 
-// `allocate_block_near` finds and commits a free 64 KB block within `NEAR_RANGE` of `site`.
-// It walks the memory regions upward from `site`, then downward, and returns null when no
-// free region in reach can hold the block.
-uint8_t* allocate_block_near(const uint8_t* site)
-{
+// `allocateBlockNear` commits a free 64 KB block within `near_range` of `site`, searching
+// upward from `site`, then downward; it returns null when no free region in reach fits.
+uint8_t *allocateBlockNear(const uint8_t *site) {
     for (bool is_upward : {true, false}) {
-        uintptr_t address = reinterpret_cast<uintptr_t>(site) & ~GRANULE_MASK;
-        while (is_within_reach(site, address) && address > LOWEST_ADDRESS) {
-            MEMORY_BASIC_INFORMATION region;
-            if (VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof region) == 0) {
+        uintptr_t address = reinterpret_cast<uintptr_t>(site) & ~granule_mask;
+        while (isWithinReach(site, address) && address > lowest_address) {
+            MEMORY_BASIC_INFORMATION Region;
+            if (VirtualQuery(reinterpret_cast<void *>(address), &Region, sizeof Region) == 0) {
                 break;
             }
 
             // Try the region at `address`, then step to the next region in the search direction.
-            if (region.State == MEM_FREE) {
-                uint8_t* block = try_allocate_in(region, site, is_upward);
+            if (Region.State == MEM_FREE) {
+                uint8_t *block = tryAllocateIn(Region, site, is_upward);
                 if (block != nullptr) {
                     return block;
                 }
             }
 
-            uintptr_t region_start = reinterpret_cast<uintptr_t>(region.BaseAddress);
+            uintptr_t region_start = reinterpret_cast<uintptr_t>(Region.BaseAddress);
             if (is_upward) {
-                address = region_start + region.RegionSize;
+                address = region_start + Region.RegionSize;
             } else {
                 address = region_start - 1;
             }
@@ -95,97 +89,88 @@ uint8_t* allocate_block_near(const uint8_t* site)
     return nullptr;
 }
 
-}
+}        // --------------------- END namespace ---------------------
 
 
-// `write_code` copies `bytes` over game code at `address`. It makes the pages writable for the
-// copy, restores their protection, and flushes the instruction cache. Without the flush, the
-// CPU could still run the old instructions.
-bool write_code(uint8_t* address, const void* bytes, size_t size)
-{
+// `writeCode` copies `bytes` over game code at `address`, with the pages made writable for the
+// copy, and flushes the instruction cache so that the CPU runs the new instructions.
+bool writeCode(uint8_t *address, const void *bytes, size_t size) {
     DWORD old_protection;
     if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old_protection)) {
         return false;
     }
 
-    memcpy(address, bytes, size);
+    std::memcpy(address, bytes, size);
     VirtualProtect(address, size, old_protection, &old_protection);
     FlushInstructionCache(GetCurrentProcess(), address, size);
     return true;
 }
 
 
-// `exchange_pointer` stores `value` in a pointer `slot` that may be read-only, and returns the
-// previous pointer. The interlocked exchange lets other threads read either the old pointer
-// or the new one, never a mix of both.
-void* exchange_pointer(void** slot, void* value)
-{
+// `exchangePointer` stores `value` in a pointer `slot` that may be read-only and returns the
+// previous pointer; the interlocked exchange never lets other threads read a mix of both.
+void *exchangePointer(void **slot, void *value) {
     DWORD old_protection;
-    VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection);
-    void* previous = InterlockedExchangePointer(slot, value);
-    VirtualProtect(slot, sizeof(void*), old_protection, &old_protection);
+    VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old_protection);
+    void *previous = InterlockedExchangePointer(slot, value);
+    VirtualProtect(slot, sizeof(void *), old_protection, &old_protection);
     return previous;
 }
 
 
-// `allocate_near` returns `size` bytes of executable memory that a `rel32` call or jump at
-// `site` can reach, or null when no free memory is in reach. A patched call cannot reach the
-// mod DLL itself: P5R.exe always loads at 0x140000000, and the DLLs load far above it.
-uint8_t* allocate_near(const uint8_t* site, size_t size)
-{
-    size_t aligned_size = (size + ALLOCATION_ALIGNMENT - 1) & ~(ALLOCATION_ALIGNMENT - 1);
+// `allocateNear` returns `size` bytes of executable memory that a `rel32` call at `site` can
+// reach, or null. The mod DLL itself loads too far above P5R.exe (0x140000000) for such a call.
+uint8_t *allocateNear(const uint8_t *site, size_t size) {
+    size_t aligned_size = (size + allocation_alignment - 1) & ~(allocation_alignment - 1);
 
     // Start a new block when the current one is full or out of reach for `site`.
-    bool fits = near_block != nullptr && near_block_used + aligned_size <= BLOCK_SIZE &&
-                is_within_reach(site, reinterpret_cast<uintptr_t>(near_block));
+    bool fits = NearBlock != nullptr && NearBlockUsed + aligned_size <= block_size &&
+                isWithinReach(site, reinterpret_cast<uintptr_t>(NearBlock));
     if (!fits) {
-        near_block = allocate_block_near(site);
-        near_block_used = 0;
-        if (near_block == nullptr) {
+        NearBlock = allocateBlockNear(site);
+        NearBlockUsed = 0;
+        if (NearBlock == nullptr) {
             return nullptr;
         }
     }
 
-    uint8_t* allocation = &near_block[near_block_used];
-    near_block_used += aligned_size;
+    uint8_t *allocation = &NearBlock[NearBlockUsed];
+    NearBlockUsed += aligned_size;
     return allocation;
 }
 
 
-// `place_jump_near` writes a jump to `target` in memory that a `rel32` call or jump at `site`
-// can reach, and returns its address, or null when no memory is in reach. Patched game code
-// can then reach a mod routine at any address through this jump.
-uint8_t* place_jump_near(const uint8_t* site, const void* target)
-{
+// `placeJumpNear` writes a jump to `target` in memory that a `rel32` call at `site` can reach,
+// and returns its address, or null; patched game code reaches any mod routine through it.
+uint8_t *placeJumpNear(const uint8_t *site, const void *target) {
     // `jmp [rip+0]` reads its 8-byte target address right after the instruction.
-    const uint8_t JUMP_INDIRECT[] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    const size_t TARGET_OFFSET = sizeof JUMP_INDIRECT;
-    const size_t JUMP_SIZE = TARGET_OFFSET + sizeof target;
-    uint8_t* jump = allocate_near(site, JUMP_SIZE);
+    constexpr uint8_t jump_indirect[] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+    constexpr size_t target_offset = sizeof jump_indirect;
+    constexpr size_t jump_size = target_offset + sizeof target;
+    uint8_t *jump = allocateNear(site, jump_size);
     if (jump == nullptr) {
         return nullptr;
     }
 
-    memcpy(jump, JUMP_INDIRECT, sizeof JUMP_INDIRECT);
-    memcpy(&jump[TARGET_OFFSET], &target, sizeof target);
-    FlushInstructionCache(GetCurrentProcess(), jump, JUMP_SIZE);
+    std::memcpy(jump, jump_indirect, sizeof jump_indirect);
+    std::memcpy(&jump[target_offset], &target, sizeof target);
+    FlushInstructionCache(GetCurrentProcess(), jump, jump_size);
     return jump;
 }
 
 
-// `retarget_call` changes the 5-byte `call rel32` at `call` to call `target` instead. It
+// `retargetCall` changes the 5-byte `call rel32` at `call` to call `target` instead. It
 // returns false, without changing the call, when `target` is out of `rel32` reach.
-bool retarget_call(uint8_t* call, const void* target)
-{
+bool retargetCall(uint8_t *call, const void *target) {
     // The displacement counts from the end of the instruction: one opcode byte and `rel32`.
-    const int CALL_LENGTH = 5;
-    const int DISPLACEMENT_OFFSET = 1;
-    int64_t displacement = reinterpret_cast<const uint8_t*>(target) - &call[CALL_LENGTH];
+    constexpr int call_length = 5;
+    constexpr int displacement_offset = 1;
+    int64_t displacement = reinterpret_cast<const uint8_t *>(target) - &call[call_length];
     int32_t rel32 = static_cast<int32_t>(displacement);
     if (rel32 != displacement) {
         return false;
     }
-    return write_code(&call[DISPLACEMENT_OFFSET], &rel32, sizeof rel32);
+    return writeCode(&call[displacement_offset], &rel32, sizeof rel32);
 }
 
-}
+}        // --------------------- END namespace core ---------------------

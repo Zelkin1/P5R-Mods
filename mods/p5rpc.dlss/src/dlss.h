@@ -17,13 +17,11 @@ struct Size {
     uint32_t height;
 };
 
-inline bool operator==(Size left, Size right)
-{
-    return left.width == right.width && left.height == right.height;
+inline bool operator==(Size Left, Size Right) {
+    return Left.width == Right.width && Left.height == Right.height;
 }
 
-// The game's pixel shaders that the mod recognizes by a hash of their bytecode. They mark the
-// phase changes, or post-process passes that change when DLSS upscales.
+// Roles of the game pixel shaders that the mod recognizes by a hash of their bytecode.
 enum class ShaderRole {
     NONE,
     LIGHT,
@@ -43,27 +41,24 @@ struct Jitter {
     float y;
 };
 
-// The textures and values that `upscaler::upscale` reads for one frame. `color`, `depth` and
-// `motion` (the motion vectors) hold the scene at `render_size`. `merged` has the output size;
-// it receives the upscaled image and replaces `color` in the post-processing passes.
-// `is_reset` is true when the previous frame was not upscaled; DLSS then drops the frames it
-// has accumulated.
+// The textures and values that `upscaler::upscale` reads for one frame.
 struct FrameInputs {
-    ComPtr<ID3D11Texture2D> color;
+    ComPtr<ID3D11Texture2D> color;        // scene color at `render_size`
     DXGI_FORMAT color_format;
-    ComPtr<ID3D11Resource> depth;
-    ComPtr<ID3D11Texture2D> motion;
+    ComPtr<ID3D11Resource> depth;          // scene depth at `render_size`
+    ComPtr<ID3D11Texture2D> motion;        // motion vectors at `render_size`
     DXGI_FORMAT motion_format;
-    ComPtr<ID3D11Texture2D> merged;
+    ComPtr<ID3D11Texture2D> merged;        // upscaled image; replaces `color` in post passes
     Size render_size;
-    Size output_size;
+    Size output_size;        // size of `merged`
     Jitter jitter;
-    bool is_reset;
+    bool is_reset;        // the previous frame was not upscaled: DLSS drops its history
 };
 
 // The unhooked `ID3D11DeviceContext::RSSetViewports`.
-using SetViewportsFunction = void (*)(ID3D11DeviceContext* context, UINT count,
-                                      const D3D11_VIEWPORT* viewports);
+using SetViewportsFunction = void (*)(ID3D11DeviceContext *context,
+                                      UINT count,
+                                      const D3D11_VIEWPORT *Viewports);
 
 }
 
@@ -71,10 +66,10 @@ namespace render {
 
 // Hooks the Direct3D 11 functions that the game draws with, and the game's present function at
 // `present_function`. Returns false when a hook fails; DLSS then stays off.
-bool install(uint8_t* present_function);
+bool install(uint8_t *present_function);
 
 // Turns DLSS on or off. The change applies from the next frame.
-void set_enabled(bool is_enabled);
+void setEnabled(bool is_enabled);
 
 }
 
@@ -85,22 +80,24 @@ namespace camera {
 bool install();
 
 // Turns on or off the motion fix for objects attached to bones.
-void set_motion_fix_enabled(bool is_enabled);
+void setMotionFixEnabled(bool is_enabled);
 
 // Starts the g-buffer pass of a frame drawn on `scene_context`, and returns the jitter that
 // the camera gets in this frame. The jitter is zero when `is_upscaled` is false.
-dlss::Jitter begin_gbuffer(ID3D11DeviceContext* scene_context, bool is_upscaled,
-                           dlss::Size render_size, dlss::Size output_size);
+dlss::Jitter beginGbuffer(ID3D11DeviceContext *scene_context,
+                          bool is_upscaled,
+                          dlss::Size RenderSize,
+                          dlss::Size OutputSize);
 
 // Re-sends the camera constants at the first g-buffer draw, when the engine has skipped their
 // upload.
-void on_first_gbuffer_draw();
+void onFirstGbufferDraw();
 
 // Ends the g-buffer pass. The motion fix applies only inside it.
-void end_gbuffer();
+void endGbuffer();
 
 // Ends the scene before post-processing. Later camera uploads get no jitter.
-void end_scene();
+void endScene();
 
 }
 
@@ -111,11 +108,11 @@ namespace texture_bias {
 void install();
 
 // Applies the switch for sharper textures.
-void set_enabled(bool is_enabled);
+void setEnabled(bool is_enabled);
 
 // Sets the texture bias for the current frame from its render and output sizes. Call it once
 // per frame, at the start of the g-buffer pass.
-void update(bool is_upscaled, dlss::Size render_size, dlss::Size output_size);
+void update(bool is_upscaled, dlss::Size RenderSize, dlss::Size OutputSize);
 
 }
 
@@ -123,29 +120,31 @@ namespace post_process {
 
 // Prepares the post-processing passes of an upscaled frame. Returns the output-size texture
 // that replaces the scene `color` in these passes, or null when it cannot be created.
-ID3D11Texture2D* begin_frame(ID3D11Texture2D* color, DXGI_FORMAT color_format,
-                             dlss::Size render_size, dlss::Size output_size);
+ID3D11Texture2D *beginFrame(ID3D11Texture2D *color,
+                            DXGI_FORMAT color_format,
+                            dlss::Size RenderSize,
+                            dlss::Size OutputSize);
 
-// Adjusts one post-process draw of shader `role` on `context`: it moves render-size inputs and
-// targets to the output size, and replaces the FXAA and SMAA passes. Returns false when the draw
-// must be skipped.
-bool on_draw(ID3D11DeviceContext* context, dlss::ShaderRole role,
-             dlss::SetViewportsFunction set_viewports);
+// `onDraw` adjusts one post-process draw of `role`: it moves render-size inputs and targets to
+// the output size and replaces FXAA and SMAA. It returns false when the draw must be skipped.
+bool onDraw(ID3D11DeviceContext *context,
+            dlss::ShaderRole role,
+            dlss::SetViewportsFunction setViewports);
 
 // Marks the replacement textures as free for the next frame, and releases the scene color.
-void end_frame();
+void endFrame();
 
 }
 
 namespace upscaler {
 
-// Runs DLSS on `immediate` and writes the result to `inputs.merged`. When DLSS cannot run,
-// `inputs.merged` gets the scene color, stretched bilinearly. The first call starts NGX.
-void upscale(ID3D11DeviceContext* immediate, const dlss::FrameInputs& inputs);
+// Runs DLSS on `immediate` and writes the result to `Inputs.merged`. When DLSS cannot run,
+// `Inputs.merged` gets the scene color, stretched bilinearly. The first call starts NGX.
+void upscale(ID3D11DeviceContext *immediate, const dlss::FrameInputs &Inputs);
 
 // Returns true after the compute shaders or DLSS have failed to start. NGX is the NVIDIA
 // runtime for DLSS.
-bool is_unavailable();
+bool isUnavailable();
 
 }
 
@@ -153,6 +152,6 @@ namespace shaders {
 
 // Compiles the HLSL in `source` with the entry point `main` for the profile `target`
 // (e.g. "cs_5_0"). Returns null and logs the compiler errors on failure.
-dlss::ComPtr<ID3DBlob> compile(const char* source, const char* target);
+dlss::ComPtr<ID3DBlob> compile(const char *source, const char *target);
 
 }

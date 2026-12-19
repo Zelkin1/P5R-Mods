@@ -12,6 +12,7 @@
 #include "core/log.h"
 #include "core/memory.h"
 #include "core/mod_main.h"
+#include "game.h"
 #include "rtti.h"
 
 // Quiet Navigator silences navigator battle lines by the battle event that triggered them, before
@@ -25,70 +26,11 @@
 
 namespace {
 
-// The per-frame line routine is
-// `int PlayNavigatorLine(entry, battle, int navigator_id, float frame_time)`, called from the
-// battle's per-frame loop. It returns 0 (call again), 1 (waiting), 2 (finished, the entry is
-// freed), or 3 (busy). The routine and its "finished" answer come from Press Turn Project's
-// No Navigator Chatter.
-const char* PLAY_NAVIGATOR_LINE_SIGNATURE =
-    "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D 6C 24 90 48 "
-    "81 EC 70 01 00 00 45 33 E4 45 8B F0 44 8B 41 24 48 8B F9";
+constexpr int max_event_lines = 32;         // safeguard against a broken list
+constexpr int speaker_id_limit = 16;        // speaker IDs below it have a filter bit
 
-// `bool MakotoGivesAnalysis(unused, battle)` returns true when Makoto voices the analysis
-// comment instead of the navigator.
-const char* MAKOTO_GIVES_ANALYSIS_SIGNATURE =
-    "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC "
-    "80 00 00 00 45 33 FF B9 34 00 00 40";
-
-const int LINE_FINISHED = 2;
-
-// The navigator object starts with its vtable pointer and keeps its queued lines in a linked
-// list. Each node starts with { next, prev }, and the line entry follows.
-const int VTABLE_OFFSET = 0;
-const int LIST_HEAD_OFFSET = 0x10;
-const int LIST_TAIL_OFFSET = 0x18;
-const int NODE_NEXT_OFFSET = 0;
-const int NODE_PAYLOAD_OFFSET = 0x10;
-const int MAX_EVENT_LINES = 32;                // safeguard against a broken list
-
-// Layout of a queued line entry, written by the event handlers and read by the per-frame line
-// routine.
-const int MESSAGE_ID_OFFSET = 0x08;            // int: index in the navigator's message file
-const int SPEAKER_OFFSET = 0x14;               // short: speaking character
-const int PHASE_OFFSET = 0x24;                 // int: 0 = delay before the line, 1 = the line
-const int STEP_OFFSET = 0x28;                  // ushort: step in phase 1, 0 = nothing shown yet
-const int16_t CURRENT_NAVIGATOR = -1;          // speaker value for the current navigator
-
-// Character IDs that the battle uses as navigator and speaker IDs.
-const int MORGANA = 3;
-const int MAKOTO = 6;
-const int FUTABA = 8;
-const int AKECHI = 9;
-const int SPEAKER_ID_LIMIT = 16;               // speaker IDs below it have a filter bit
-
-// Navigator vtable slots for the battle events. The party-status event covers ailments and the
-// boost a Baton Pass gives; only its boost messages, from the first, second, and later passes,
-// are silenced.
-const int PARTY_STATUS_SLOT = 10;
-const int KNOCKDOWN_SLOT = 13;                 // enemies knocked down, by any cause
-const int CRITICAL_HIT_SLOT = 17;              // critical hit on an enemy
-const int ANALYSIS_SLOT = 60;                  // enemy analyzed, comment played at once
-const int BATON_PASS_SLOT = 62;                // Baton Pass made
-const int FIRST_BOOST_MESSAGE = 749;
-const int LAST_BOOST_MESSAGE = 754;
-
-// Message indexes of the weakness hints that the navigator gives after RB. Vtable slots 29 to 39
-// queue these hints and no other lines. The mod matches the messages; otherwise, it would replace
-// 11 more slots per navigator.
-const int FIRST_HINT_MESSAGE = 442;
-const int LAST_HINT_MESSAGE = 457;
-
-// Message index of Morgana's "Ha! It's almost scary how good I am!".
-const int MORGANA_BOAST_MESSAGE = 374;
-
-// Tags older than this are dropped. The game can free a queued line without the per-frame line
-// routine finishing it, and a new line at the same address could then inherit the tag.
-const uint64_t TAG_MAX_AGE_MS = 30000;
+// Age at which a tag is dropped, before a reused line address could inherit it.
+constexpr uint64_t tag_max_age_ms = 30000;
 
 // Battle events whose navigator lines can be silenced.
 enum class LineKind {
@@ -100,31 +42,18 @@ enum class LineKind {
     MORGANA_BOAST,
 };
 
-const LineKind ALL_KINDS[] = {
-    LineKind::CRITICAL_HIT,
-    LineKind::KNOCKDOWN,
-    LineKind::ANALYSIS,
-    LineKind::BATON_PASS,
-    LineKind::WEAKNESS_HINT,
-    LineKind::MORGANA_BOAST,
+constexpr LineKind all_kinds[] = {
+    LineKind::CRITICAL_HIT, LineKind::KNOCKDOWN,     LineKind::ANALYSIS,
+    LineKind::BATON_PASS,   LineKind::WEAKNESS_HINT, LineKind::MORGANA_BOAST,
 };
-
-// Every replaced event handler takes and forwards six arguments: `self`, `battle`, two register
-// arguments, and two stack slots. This covers each replaced slot; the Baton Pass handler reads one
-// stack argument, and the others read none. The roles of `argument_3` to `argument_6` are unknown.
-using EventHandlerFn = intptr_t(intptr_t self, intptr_t battle, intptr_t argument_3,
-                                intptr_t argument_4, intptr_t argument_5, intptr_t argument_6);
-using PlayNavigatorLineFn = int(uint8_t* entry, intptr_t battle, int navigator_id,
-                                float frame_time);
-using MakotoGivesAnalysisFn = uint8_t(intptr_t unused, intptr_t battle);
 
 // A vtable slot and the handler that replaces the game's handler in it.
 struct SlotPatch {
     int slot;
-    EventHandlerFn* replacement;
+    game::EventHandlerFunction *replacement;
 };
 
-// Position of each replaced slot in `SLOT_PATCHES` and in `NavigatorClass::originals`.
+// Position of each replaced slot in `slot_patches` and in `NavigatorClass::originals`.
 enum PatchIndex {
     PARTY_STATUS_PATCH,
     KNOCKDOWN_PATCH,
@@ -136,14 +65,13 @@ enum PatchIndex {
 
 // A navigator class, found by its RTTI name, with the game handlers that the mod replaced.
 struct NavigatorClass {
-    const char* name;                          // class name in the RTTI type name
+    const char *name;        // class name in the RTTI type name
     int speaker;
-    uint8_t* vtable;                           // null when the class was not found
-    EventHandlerFn* originals[SLOT_COUNT];
+    uint8_t *vtable;        // null when the class was not found
+    game::EventHandlerFunction *originals[SLOT_COUNT];
 };
 
-// The battle event that queued a line entry. The message ID and time guard against a reused
-// entry address.
+// The battle event that queued a line; message ID and time guard against a reused address.
 struct Tag {
     LineKind kind;
     int message_id;
@@ -152,44 +80,47 @@ struct Tag {
 
 // The tags of the queued line entries, with the lock that guards them.
 struct TagTable {
-    std::mutex mutex;                          // guards `tags`
-    std::unordered_map<uint8_t*, Tag> tags;    // tags by line entry address
+    std::mutex mutex;                               // guards `tags`
+    std::unordered_map<uint8_t *, Tag> tags;        // tags by line entry address
 };
 
-NavigatorClass navigators[] = {
+// Original game functions that the hooks replace; each one is null until its hook exists.
+struct Originals {
+    game::PlayNavigatorLineFunction *playNavigatorLine;
+};
+
+constinit NavigatorClass Navigators[] = {
     {
         .name = "MORGANA",
-        .speaker = MORGANA,
+        .speaker = game::morgana_id,
         .vtable = nullptr,
         .originals = {},
     },
     {
         .name = "FUTABA",
-        .speaker = FUTABA,
+        .speaker = game::futaba_id,
         .vtable = nullptr,
         .originals = {},
     },
     {
         .name = "AKECHI",
-        .speaker = AKECHI,
+        .speaker = game::akechi_id,
         .vtable = nullptr,
         .originals = {},
     },
 };
 
-// The event switches use the low bits (`get_kind_bit`) and the character switches use the bits
-// from 8 up (`get_speaker_bit`). The whole set is swapped in at once when the settings change.
-std::atomic<uint32_t> filter_bits = 0;
+constinit Originals Orig = {};
+TagTable QueuedTags;        // used by the battle hooks and `setSuspended` on any thread
 
-// The battle hooks and `set_suspended` can use the tags from different threads.
-TagTable tag_table;
-PlayNavigatorLineFn* original_play_navigator_line = nullptr;
-MakotoGivesAnalysisFn* makoto_gives_analysis = nullptr;     // null when not found
+// Low bits: event switches (`getKindBit`); bits 8 and up: speakers (`getSpeakerBit`).
+constinit std::atomic<uint32_t> FilterBits = 0;
+constinit game::MakotoGivesAnalysisFunction *makotoGivesAnalysis =
+    nullptr;        // null if not found
 
 
-// `get_kind_name` returns the name of a battle event for the log.
-const char* get_kind_name(LineKind kind)
-{
+// `getKindName` returns the name of a battle event for the log.
+const char *getKindName(LineKind kind) {
     switch (kind) {
     case LineKind::CRITICAL_HIT:
         return "CriticalHit";
@@ -208,492 +139,481 @@ const char* get_kind_name(LineKind kind)
 }
 
 
-// `get_speaker_name` returns the name of a character ID for the log.
-std::string get_speaker_name(int id)
-{
+// `getSpeakerName` returns the name of a character ID for the log.
+std::string getSpeakerName(int id) {
     switch (id) {
-    case MORGANA:
+    case game::morgana_id:
         return "Morgana";
-    case MAKOTO:
+    case game::makoto_id:
         return "Makoto";
-    case FUTABA:
+    case game::futaba_id:
         return "Futaba";
-    case AKECHI:
+    case game::akechi_id:
         return "Akechi";
     }
     return "character " + std::to_string(id);
 }
 
 
-// `get_kind_bit` returns the `filter_bits` bit for the switch of a battle event.
-uint32_t get_kind_bit(LineKind kind)
-{
+// `getKindBit` returns the `FilterBits` bit for the switch of a battle event.
+uint32_t getKindBit(LineKind kind) {
     return 1u << static_cast<int>(kind);
 }
 
 
-// `get_speaker_bit` returns the `filter_bits` bit for the switch of a character.
-uint32_t get_speaker_bit(int speaker)
-{
-    const int SPEAKER_SHIFT = 8;               // first bit above the event bits
-    return 1u << (SPEAKER_SHIFT + speaker);
+// `getSpeakerBit` returns the `FilterBits` bit for the switch of a character.
+uint32_t getSpeakerBit(int speaker) {
+    constexpr int speaker_shift = 8;        // first bit above the event bits
+    return 1u << (speaker_shift + speaker);
 }
 
 
-// `is_silenced` tells whether the switches in `bits` silence a line of this battle event by this
+// `isSilenced` tells whether the switches in `bits` silence a line of this battle event by this
 // speaker.
-bool is_silenced(uint32_t bits, LineKind kind, int speaker)
-{
-    bool is_known_speaker = speaker >= 0 && speaker < SPEAKER_ID_LIMIT;
-    bool is_kind_silenced = (bits & get_kind_bit(kind)) != 0;
-    bool is_speaker_silenced = is_known_speaker && (bits & get_speaker_bit(speaker)) != 0;
+bool isSilenced(uint32_t bits, LineKind kind, int speaker) {
+    bool is_known_speaker = speaker >= 0 && speaker < speaker_id_limit;
+    bool is_kind_silenced = (bits & getKindBit(kind)) != 0;
+    bool is_speaker_silenced = is_known_speaker && (bits & getSpeakerBit(speaker)) != 0;
     return is_kind_silenced && is_speaker_silenced;
 }
 
 
-// `format_list` turns a list built as ", a, b" into "a, b", or returns `empty_text` for an empty
+// `formatList` turns a list built as ", a, b" into "a, b", or returns `empty_text` for an empty
 // list.
-std::string format_list(const std::string& names, const char* empty_text)
-{
-    const size_t SEPARATOR_LENGTH = 2;         // length of the leading ", "
+std::string formatList(const std::string &names, const char *empty_text) {
+    constexpr size_t separator_length = 2;        // length of the leading ", "
     if (names.empty()) {
         return empty_text;
     }
-    return names.substr(SEPARATOR_LENGTH);
+    return names.substr(separator_length);
 }
 
 
-// `describe_filter` lists the silenced battle events and characters for the log.
-std::string describe_filter(uint32_t bits)
-{
+// `describeFilter` lists the silenced battle events and characters for the log.
+std::string describeFilter(uint32_t bits) {
     std::string kinds;
-    for (LineKind kind : ALL_KINDS) {
-        if ((bits & get_kind_bit(kind)) != 0) {
-            kinds += std::string(", ") + get_kind_name(kind);
+    for (LineKind kind : all_kinds) {
+        if ((bits & getKindBit(kind)) != 0) {
+            kinds += std::string(", ") + getKindName(kind);
         }
     }
 
     std::string speakers;
-    for (int speaker : {MORGANA, MAKOTO, FUTABA, AKECHI}) {
-        if ((bits & get_speaker_bit(speaker)) != 0) {
-            speakers += ", " + get_speaker_name(speaker);
+    for (int speaker : {game::morgana_id, game::makoto_id, game::futaba_id, game::akechi_id}) {
+        if ((bits & getSpeakerBit(speaker)) != 0) {
+            speakers += ", " + getSpeakerName(speaker);
         }
     }
-    return format_list(kinds, "nothing") + " for " + format_list(speakers, "no one");
+    return formatList(kinds, "nothing") + " for " + formatList(speakers, "no one");
 }
 
 
-// `read_message_id` returns the message index of a queued line entry.
-int read_message_id(const uint8_t* entry)
-{
-    return core::read_at<int32_t>(entry, MESSAGE_ID_OFFSET);
-}
-
-
-// `is_not_started` tells whether nothing of a queued line has been shown or voiced yet.
-bool is_not_started(const uint8_t* entry)
-{
-    int32_t phase = core::read_at<int32_t>(entry, PHASE_OFFSET);
-    uint16_t step = core::read_at<uint16_t>(entry, STEP_OFFSET);
-    return phase == 0 || (phase == 1 && step == 0);
-}
-
-
-// `find_tagged_kind` returns the battle event that queued a line entry, when a tag for it exists,
+// `findTaggedKind` returns the battle event that queued a line entry, when a tag for it exists,
 // holds the same message ID, and is not too old. It deletes no tag.
-std::optional<LineKind> find_tagged_kind(TagTable& table, uint8_t* entry, int message_id)
-{
-    std::lock_guard lock(table.mutex);
-    auto found = table.tags.find(entry);
-    if (found == table.tags.end()) {
+std::optional<LineKind> findTaggedKind(TagTable &Table, uint8_t *entry, int message_id) {
+    std::lock_guard lock(Table.mutex);
+    auto Found = Table.tags.find(entry);
+    if (Found == Table.tags.end()) {
         return std::nullopt;
     }
 
-    const Tag& tag = found->second;
-    bool is_fresh = GetTickCount64() - tag.time_ms <= TAG_MAX_AGE_MS;
-    if (tag.message_id != message_id || !is_fresh) {
+    const Tag &Matched = Found->second;
+    bool is_fresh = GetTickCount64() - Matched.time_ms <= tag_max_age_ms;
+    if (Matched.message_id != message_id || !is_fresh) {
         return std::nullopt;
     }
-    return tag.kind;
+    return Matched.kind;
 }
 
 
-// `remove_tag` forgets a line entry once it is finished or dropped.
-void remove_tag(TagTable& table, uint8_t* entry)
-{
-    std::lock_guard lock(table.mutex);
-    table.tags.erase(entry);
+// `removeTag` forgets a line entry once it is finished or dropped.
+void removeTag(TagTable &Table, uint8_t *entry) {
+    std::lock_guard lock(Table.mutex);
+    Table.tags.erase(entry);
 }
 
 
-// `clear_tags` forgets every tagged line entry.
-void clear_tags(TagTable& table)
-{
-    std::lock_guard lock(table.mutex);
-    table.tags.clear();
+// `clearTags` forgets every tagged line entry.
+void clearTags(TagTable &Table) {
+    std::lock_guard lock(Table.mutex);
+    Table.tags.clear();
 }
 
 
-// `find_class` returns the navigator class of a navigator object, matched by its vtable, or
+// `findClass` returns the navigator class of a navigator object, matched by its vtable, or
 // null for another class.
-const NavigatorClass* find_class(std::span<const NavigatorClass> classes, intptr_t self)
-{
-    uint8_t* vtable = core::read_at<uint8_t*>(reinterpret_cast<uint8_t*>(self), VTABLE_OFFSET);
-    for (const NavigatorClass& navigator : classes) {
-        if (navigator.vtable == vtable) {
-            return &navigator;
+const NavigatorClass *findClass(std::span<const NavigatorClass> Classes, intptr_t self) {
+    uint8_t *vtable = game::readVtable(reinterpret_cast<uint8_t *>(self));
+    for (const NavigatorClass &Navigator : Classes) {
+        if (Navigator.vtable == vtable) {
+            return &Navigator;
         }
     }
     return nullptr;
 }
 
 
-// `on_queued_event` handles the battle events that queue their lines. It runs the game handler,
-// then tags the lines that the handler appended to the navigator's list for
-// `on_play_navigator_line` to drop. With `is_boost_only`, it tags only Baton Pass boosts.
-intptr_t on_queued_event(LineKind kind, PatchIndex patch_index, bool is_boost_only, intptr_t self,
-                         intptr_t battle, intptr_t argument_3, intptr_t argument_4,
-                         intptr_t argument_5, intptr_t argument_6)
-{
-    // `find_class` always finds the class: the game reaches this handler only through a patched
+// `onQueuedEvent` runs the game's handler of a battle event that queues lines, then tags the new
+// lines for `onPlayNavigatorLine` to drop; with `is_boost_only`, it tags only Baton Pass boosts.
+intptr_t onQueuedEvent(LineKind kind,
+                       PatchIndex patch_index,
+                       bool is_boost_only,
+                       intptr_t self,
+                       intptr_t battle,
+                       intptr_t argument_3,
+                       intptr_t argument_4,
+                       intptr_t argument_5,
+                       intptr_t argument_6) {
+
+    // `findClass` always finds the class: the game reaches this handler only through a patched
     // slot of a found vtable, on an object with that vtable.
-    const NavigatorClass* navigator = find_class(navigators, self);
+    const NavigatorClass *Navigator = findClass(Navigators, self);
 
     // The old tail marks where the lines that the game handler appends will start.
-    auto* object = reinterpret_cast<uint8_t*>(self);
-    uint8_t* old_tail = core::read_at<uint8_t*>(object, LIST_TAIL_OFFSET);
-    intptr_t result = navigator->originals[patch_index](self, battle, argument_3, argument_4,
+    auto *object = reinterpret_cast<uint8_t *>(self);
+    uint8_t *old_tail = game::readListTail(object);
+    intptr_t result = Navigator->originals[patch_index](self, battle, argument_3, argument_4,
                                                         argument_5, argument_6);
 
     // Tag each node after the old tail, or every node when the list was empty.
-    uint8_t* node;
+    uint8_t *node;
     if (old_tail != nullptr) {
-        node = core::read_at<uint8_t*>(old_tail, NODE_NEXT_OFFSET);
+        node = game::readNextNode(old_tail);
     } else {
-        node = core::read_at<uint8_t*>(object, LIST_HEAD_OFFSET);
+        node = game::readListHead(object);
     }
-    std::lock_guard lock(tag_table.mutex);
+    std::lock_guard lock(QueuedTags.mutex);
     uint64_t now_ms = GetTickCount64();
-    for (int count = 0; node != nullptr && count < MAX_EVENT_LINES; count++) {
-        uint8_t* entry = &node[NODE_PAYLOAD_OFFSET];
-        int message = read_message_id(entry);
-        bool is_boost = message >= FIRST_BOOST_MESSAGE && message <= LAST_BOOST_MESSAGE;
+    for (int count = 0; node != nullptr && count < max_event_lines; count++) {
+        uint8_t *entry = game::findNodeEntry(node);
+        int message = game::readMessageId(entry);
+        bool is_boost =
+            message >= game::first_boost_message && message <= game::last_boost_message;
         if (!is_boost_only || is_boost) {
-            tag_table.tags[entry] = {
+            QueuedTags.tags[entry] = {
                 .kind = kind,
                 .message_id = message,
                 .time_ms = now_ms,
             };
         }
-        node = core::read_at<uint8_t*>(node, NODE_NEXT_OFFSET);
+        node = game::readNextNode(node);
     }
     return result;
 }
 
 
-// `on_analysis` handles an enemy analysis. The game handler plays its comment at once instead
-// of queuing it; `on_analysis` skips that handler when the comment is silenced.
-intptr_t on_analysis(intptr_t self, intptr_t battle, intptr_t argument_3, intptr_t argument_4,
-                     intptr_t argument_5, intptr_t argument_6)
-{
-    const NavigatorClass* navigator = find_class(navigators, self);
-    uint32_t bits = filter_bits;
-    if ((bits & get_kind_bit(LineKind::ANALYSIS)) != 0) {
+// `onAnalysis` handles an enemy analysis. The game handler plays its comment at once instead
+// of queuing it; `onAnalysis` skips that handler when the comment is silenced.
+intptr_t onAnalysis(intptr_t self,
+                    intptr_t battle,
+                    intptr_t argument_3,
+                    intptr_t argument_4,
+                    intptr_t argument_5,
+                    intptr_t argument_6) {
+
+    const NavigatorClass *Navigator = findClass(Navigators, self);
+    uint32_t bits = FilterBits;
+    if ((bits & getKindBit(LineKind::ANALYSIS)) != 0) {
         // Without the game check, the comment is attributed to the navigator.
-        bool is_by_makoto =
-            makoto_gives_analysis != nullptr && makoto_gives_analysis(0, battle) != 0;
-        int speaker = is_by_makoto ? MAKOTO : navigator->speaker;
-        if (is_silenced(bits, LineKind::ANALYSIS, speaker)) {
-            std::string speaker_name = get_speaker_name(speaker);
-            core::write_log("Silenced an analysis comment by %s.", speaker_name.c_str());
+        bool is_by_makoto = makotoGivesAnalysis != nullptr && makotoGivesAnalysis(0, battle) != 0;
+        int speaker = is_by_makoto ? game::makoto_id : Navigator->speaker;
+        if (isSilenced(bits, LineKind::ANALYSIS, speaker)) {
+            std::string speaker_name = getSpeakerName(speaker);
+            core::writeLog("Silenced an analysis comment by %s.", speaker_name.c_str());
             return 0;
         }
     }
 
     // A played analysis comment clears the navigator's queue; otherwise, the tags of the freed
     // lines would stay, and a new line at the same address could inherit one.
-    intptr_t result = navigator->originals[ANALYSIS_PATCH](self, battle, argument_3, argument_4,
+    intptr_t result = Navigator->originals[ANALYSIS_PATCH](self, battle, argument_3, argument_4,
                                                            argument_5, argument_6);
-    clear_tags(tag_table);
+    clearTags(QueuedTags);
     return result;
 }
 
 
 // The four handlers below replace the game handlers of queued events in the navigator vtables.
-// `on_party_status` tags only the Baton Pass boost lines among the party-status lines.
-intptr_t on_party_status(intptr_t self, intptr_t battle, intptr_t argument_3,
-                         intptr_t argument_4, intptr_t argument_5, intptr_t argument_6)
-{
-    return on_queued_event(LineKind::BATON_PASS, PARTY_STATUS_PATCH, true, self, battle,
-                           argument_3, argument_4, argument_5, argument_6);
+// `onPartyStatus` tags only the Baton Pass boost lines among the party-status lines.
+intptr_t onPartyStatus(intptr_t self,
+                       intptr_t battle,
+                       intptr_t argument_3,
+                       intptr_t argument_4,
+                       intptr_t argument_5,
+                       intptr_t argument_6) {
+
+    return onQueuedEvent(LineKind::BATON_PASS, PARTY_STATUS_PATCH, true, self, battle, argument_3,
+                         argument_4, argument_5, argument_6);
 }
 
 
-intptr_t on_knockdown(intptr_t self, intptr_t battle, intptr_t argument_3, intptr_t argument_4,
-                      intptr_t argument_5, intptr_t argument_6)
-{
-    return on_queued_event(LineKind::KNOCKDOWN, KNOCKDOWN_PATCH, false, self, battle, argument_3,
-                           argument_4, argument_5, argument_6);
+intptr_t onKnockdown(intptr_t self,
+                     intptr_t battle,
+                     intptr_t argument_3,
+                     intptr_t argument_4,
+                     intptr_t argument_5,
+                     intptr_t argument_6) {
+
+    return onQueuedEvent(LineKind::KNOCKDOWN, KNOCKDOWN_PATCH, false, self, battle, argument_3,
+                         argument_4, argument_5, argument_6);
 }
 
 
-intptr_t on_critical_hit(intptr_t self, intptr_t battle, intptr_t argument_3,
-                         intptr_t argument_4, intptr_t argument_5, intptr_t argument_6)
-{
-    return on_queued_event(LineKind::CRITICAL_HIT, CRITICAL_HIT_PATCH, false, self, battle,
-                           argument_3, argument_4, argument_5, argument_6);
+intptr_t onCriticalHit(intptr_t self,
+                       intptr_t battle,
+                       intptr_t argument_3,
+                       intptr_t argument_4,
+                       intptr_t argument_5,
+                       intptr_t argument_6) {
+
+    return onQueuedEvent(LineKind::CRITICAL_HIT, CRITICAL_HIT_PATCH, false, self, battle,
+                         argument_3, argument_4, argument_5, argument_6);
 }
 
 
-intptr_t on_baton_pass(intptr_t self, intptr_t battle, intptr_t argument_3, intptr_t argument_4,
-                       intptr_t argument_5, intptr_t argument_6)
-{
-    return on_queued_event(LineKind::BATON_PASS, BATON_PASS_PATCH, false, self, battle,
-                           argument_3, argument_4, argument_5, argument_6);
+intptr_t onBatonPass(intptr_t self,
+                     intptr_t battle,
+                     intptr_t argument_3,
+                     intptr_t argument_4,
+                     intptr_t argument_5,
+                     intptr_t argument_6) {
+
+    return onQueuedEvent(LineKind::BATON_PASS, BATON_PASS_PATCH, false, self, battle, argument_3,
+                         argument_4, argument_5, argument_6);
 }
 
 
 // Replaced slots, in `PatchIndex` order.
-const SlotPatch SLOT_PATCHES[SLOT_COUNT] = {
+constexpr SlotPatch slot_patches[SLOT_COUNT] = {
     {
-        .slot = PARTY_STATUS_SLOT,
-        .replacement = on_party_status,
+        .slot = game::party_status_slot,
+        .replacement = onPartyStatus,
     },
     {
-        .slot = KNOCKDOWN_SLOT,
-        .replacement = on_knockdown,
+        .slot = game::knockdown_slot,
+        .replacement = onKnockdown,
     },
     {
-        .slot = CRITICAL_HIT_SLOT,
-        .replacement = on_critical_hit,
+        .slot = game::critical_hit_slot,
+        .replacement = onCriticalHit,
     },
     {
-        .slot = ANALYSIS_SLOT,
-        .replacement = on_analysis,
+        .slot = game::analysis_slot,
+        .replacement = onAnalysis,
     },
     {
-        .slot = BATON_PASS_SLOT,
-        .replacement = on_baton_pass,
+        .slot = game::baton_pass_slot,
+        .replacement = onBatonPass,
     },
 };
 
 
-// `find_silenced_kind` returns the battle event whose switches in `bits` silence a queued line:
+// `findSilencedKind` returns the battle event whose switches in `bits` silence a queued line:
 // the event of its tag, a weakness hint, or Morgana's boast, or nothing when the line plays.
-std::optional<LineKind> find_silenced_kind(uint32_t bits,
-                                           std::optional<LineKind> tagged_kind,
-                                           int message_id,
-                                           int speaker)
-{
+std::optional<LineKind> findSilencedKind(uint32_t bits,
+                                         std::optional<LineKind> tagged_kind,
+                                         int message_id,
+                                         int speaker) {
+
     // Weakness hints are queued by slots that the mod does not replace, and carry no tag.
-    bool is_hint = message_id >= FIRST_HINT_MESSAGE && message_id <= LAST_HINT_MESSAGE;
+    bool is_hint = message_id >= game::first_hint_message && message_id <= game::last_hint_message;
     std::optional<LineKind> kind = tagged_kind;
     if (!kind && is_hint)
         kind = LineKind::WEAKNESS_HINT;
-    if (kind && is_silenced(bits, *kind, speaker))
+    if (kind && isSilenced(bits, *kind, speaker))
         return kind;
 
     // The knockdown event tags Morgana's boast; with the knockdown switch off, the boast is
     // silenced by `SilenceMorganaBoast`. Futaba and Akechi use index 374 for other lines.
-    bool is_boast = message_id == MORGANA_BOAST_MESSAGE && speaker == MORGANA;
-    if (is_boast && is_silenced(bits, LineKind::MORGANA_BOAST, speaker))
+    bool is_boast = message_id == game::morgana_boast_message && speaker == game::morgana_id;
+    if (is_boast && isSilenced(bits, LineKind::MORGANA_BOAST, speaker))
         return LineKind::MORGANA_BOAST;
     return std::nullopt;
 }
 
 
-// `on_play_navigator_line` replaces the per-frame line routine. Before a tagged line, a weakness
-// hint, or Morgana's boast starts, it answers "finished" when the settings silence that line, and
-// the game then frees the line without showing or voicing it.
-int on_play_navigator_line(uint8_t* entry, intptr_t battle, int navigator_id, float frame_time)
-{
+// `onPlayNavigatorLine` answers "finished" before a silenced line starts (tagged, weakness hint,
+// or Morgana's boast), so that the game frees the line without showing or voicing it.
+int onPlayNavigatorLine(uint8_t *entry, intptr_t battle, int navigator_id, float frame_time) {
     // The game never passes a null entry: its routine reads the entry in its prologue with no
     // null test.
-    if (is_not_started(entry)) {
-        int message = read_message_id(entry);
-        int16_t speaker_id = core::read_at<int16_t>(entry, SPEAKER_OFFSET);
-        int speaker = speaker_id != CURRENT_NAVIGATOR ? speaker_id : navigator_id;
-        std::optional<LineKind> tagged_kind = find_tagged_kind(tag_table, entry, message);
-        std::optional<LineKind> kind =
-            find_silenced_kind(filter_bits, tagged_kind, message, speaker);
+    if (!game::isLineShown(entry)) {
+        int message = game::readMessageId(entry);
+        int16_t speaker_id = game::readSpeaker(entry);
+        int speaker = speaker_id != game::current_navigator_id ? speaker_id : navigator_id;
+        std::optional<LineKind> tagged_kind = findTaggedKind(QueuedTags, entry, message);
+        std::optional<LineKind> kind = findSilencedKind(FilterBits, tagged_kind, message, speaker);
         if (kind) {
-            remove_tag(tag_table, entry);
+            removeTag(QueuedTags, entry);
 
             // In the message file, the line is named after the speaker and its message
             // index + 1.
-            std::string speaker_name = get_speaker_name(speaker);
-            core::write_log("Silenced %s line btl_support_%02d_%03d by %s.",
-                            get_kind_name(*kind), speaker, message + 1, speaker_name.c_str());
-            return LINE_FINISHED;
+            std::string speaker_name = getSpeakerName(speaker);
+            core::writeLog("Silenced %s line btl_support_%02d_%03d by %s.", getKindName(*kind),
+                           speaker, message + 1, speaker_name.c_str());
+            return game::line_finished;
         }
     }
 
     // A finished line is freed; its tag must go before a new line reuses the address.
-    int result = original_play_navigator_line(entry, battle, navigator_id, frame_time);
-    if (result == LINE_FINISHED) {
-        remove_tag(tag_table, entry);
+    int result = Orig.playNavigatorLine(entry, battle, navigator_id, frame_time);
+    if (result == game::line_finished) {
+        removeTag(QueuedTags, entry);
     }
     return result;
 }
 
 
-// `get_slot_address` returns the address of a vtable slot. A vtable is an array of function
+// `getSlotAddress` returns the address of a vtable slot. A vtable is an array of function
 // pointers, one per virtual method.
-void** get_slot_address(uint8_t* vtable, int slot)
-{
-    return &reinterpret_cast<void**>(vtable)[slot];
+void **getSlotAddress(uint8_t *vtable, int slot) {
+    return &reinterpret_cast<void **>(vtable)[slot];
 }
 
 
-// `set_slots_patched` writes the mod handlers into the vtable of each navigator class in
-// `classes`, or puts the game handlers that `mod::start` saved back when `is_patched` is false.
-void set_slots_patched(std::span<const NavigatorClass> classes, bool is_patched)
-{
-    for (const NavigatorClass& navigator : classes) {
-        if (navigator.vtable == nullptr) {
+// `setSlotsPatched` writes the mod handlers into the vtable of each navigator class in
+// `Classes`, or puts the game handlers that `mod::start` saved back when `is_patched` is false.
+void setSlotsPatched(std::span<const NavigatorClass> Classes, bool is_patched) {
+    for (const NavigatorClass &Navigator : Classes) {
+        if (Navigator.vtable == nullptr) {
             continue;
         }
 
         for (int index = 0; index < SLOT_COUNT; index++) {
-            void** slot = get_slot_address(navigator.vtable, SLOT_PATCHES[index].slot);
-            EventHandlerFn* handler =
-                is_patched ? SLOT_PATCHES[index].replacement : navigator.originals[index];
-            core::exchange_pointer(slot, reinterpret_cast<void*>(handler));
+            void **slot = getSlotAddress(Navigator.vtable, slot_patches[index].slot);
+            game::EventHandlerFunction *handler =
+                is_patched ? slot_patches[index].replacement : Navigator.originals[index];
+            core::exchangePointer(slot, reinterpret_cast<void *>(handler));
         }
 
         if (is_patched) {
-            core::write_log("Listening to %s's critical-hit, knockdown, analysis and Baton Pass "
-                            "events (vtable 0x%llX).", navigator.name,
-                            core::hex(navigator.vtable));
+            core::writeLog("Listening to %s's critical-hit, knockdown, analysis and Baton Pass "
+                           "events (vtable 0x%llX).",
+                           Navigator.name, core::hex(Navigator.vtable));
         }
     }
 }
 
-}
+}        // --------------------- END namespace ---------------------
 
 
-// `mod::apply_settings` builds `filter_bits` from the settings switches, also while the game
+// `mod::applySettings` builds `FilterBits` from the settings switches, also while the game
 // runs, and logs what is silenced.
-void mod::apply_settings(const core::Settings& settings)
-{
+void mod::applySettings(const core::Settings &Config) {
     // The setting names must match the properties in Config.cs; the shared C# shim sends the
     // settings as JSON with those names.
     uint32_t bits = 0;
     const struct {
-        const char* name;
+        const char *name;
         uint32_t bit;
     } SWITCHES[] = {
         {
             .name = "SilenceCriticalHits",
-            .bit = get_kind_bit(LineKind::CRITICAL_HIT),
+            .bit = getKindBit(LineKind::CRITICAL_HIT),
         },
         {
             .name = "SilenceKnockdowns",
-            .bit = get_kind_bit(LineKind::KNOCKDOWN),
+            .bit = getKindBit(LineKind::KNOCKDOWN),
         },
         {
             .name = "SilenceAnalysis",
-            .bit = get_kind_bit(LineKind::ANALYSIS),
+            .bit = getKindBit(LineKind::ANALYSIS),
         },
         {
             .name = "SilenceBatonPass",
-            .bit = get_kind_bit(LineKind::BATON_PASS),
+            .bit = getKindBit(LineKind::BATON_PASS),
         },
         {
             .name = "SilenceWeaknessHints",
-            .bit = get_kind_bit(LineKind::WEAKNESS_HINT),
+            .bit = getKindBit(LineKind::WEAKNESS_HINT),
         },
         {
             .name = "SilenceMorganaBoast",
-            .bit = get_kind_bit(LineKind::MORGANA_BOAST),
+            .bit = getKindBit(LineKind::MORGANA_BOAST),
         },
         {
             .name = "Morgana",
-            .bit = get_speaker_bit(MORGANA),
+            .bit = getSpeakerBit(game::morgana_id),
         },
         {
             .name = "Makoto",
-            .bit = get_speaker_bit(MAKOTO),
+            .bit = getSpeakerBit(game::makoto_id),
         },
         {
             .name = "Futaba",
-            .bit = get_speaker_bit(FUTABA),
+            .bit = getSpeakerBit(game::futaba_id),
         },
         {
             .name = "Akechi",
-            .bit = get_speaker_bit(AKECHI),
+            .bit = getSpeakerBit(game::akechi_id),
         },
     };
-    for (const auto& entry : SWITCHES) {
-        if (settings.get_bool(entry.name)) {
-            bits |= entry.bit;
+    for (const auto &Entry : SWITCHES) {
+        if (core::getBool(Config, Entry.name)) {
+            bits |= Entry.bit;
         }
     }
 
-    filter_bits = bits;
-    core::write_log("Silencing %s.", describe_filter(bits).c_str());
+    FilterBits = bits;
+    core::writeLog("Silencing %s.", describeFilter(bits).c_str());
 }
 
 
-// `mod::start` applies the settings, replaces the event slots of the navigator classes, hooks
-// the per-frame line routine, and finds the Makoto analysis check. Each part that is not found
-// is logged, and the other parts still work.
-void mod::start(const core::Settings& settings)
-{
-    mod::apply_settings(settings);
+// `mod::start` applies the settings, replaces the navigator event slots, hooks the line routine,
+// and finds the Makoto analysis check; a part that is not found is logged, the rest works.
+void mod::start(const core::Settings &Config) {
+    mod::applySettings(Config);
 
     // The navigator classes are found by their MSVC RTTI type names; nothing depends on fixed
     // addresses.
-    for (NavigatorClass& navigator : navigators) {
-        std::string type_name = std::string(".?AV") + navigator.name + "@support@btl@@";
-        navigator.vtable = rtti::find_vtable(type_name.c_str());
-        if (navigator.vtable == nullptr) {
-            core::write_log("Could not find the %s navigator class; its lines will not be "
-                            "silenced.", navigator.name);
+    for (NavigatorClass &Navigator : Navigators) {
+        std::string type_name = std::string(".?AV") + Navigator.name + "@support@btl@@";
+        Navigator.vtable = rtti::findVtable(type_name.c_str());
+        if (Navigator.vtable == nullptr) {
+            core::writeLog("Could not find the %s navigator class; its lines will not be "
+                           "silenced.",
+                           Navigator.name);
             continue;
         }
 
         // The game handlers are saved before any slot points to a mod handler, which
         // forwards to them.
         for (int index = 0; index < SLOT_COUNT; index++) {
-            void** slot = get_slot_address(navigator.vtable, SLOT_PATCHES[index].slot);
-            navigator.originals[index] = reinterpret_cast<EventHandlerFn*>(*slot);
+            void **slot = getSlotAddress(Navigator.vtable, slot_patches[index].slot);
+            Navigator.originals[index] = reinterpret_cast<game::EventHandlerFunction *>(*slot);
         }
     }
-    set_slots_patched(navigators, true);
+    setSlotsPatched(Navigators, true);
 
     // Without the line routine hook, queued lines are tagged but never dropped.
-    uint8_t* play_line = core::find_pattern(PLAY_NAVIGATOR_LINE_SIGNATURE);
+    uint8_t *play_line = core::findPattern(game::play_navigator_line_signature);
     if (play_line == nullptr) {
-        core::write_log("Could not find the navigator line routine (unsupported game version, or "
-                        "another mod has replaced it). Critical-hit, knockdown and weakness-hint "
-                        "lines will not be silenced.");
-    } else if (core::create_hook(play_line, on_play_navigator_line,
-                                 &original_play_navigator_line) &&
-               core::enable_hook(play_line)) {
-        core::write_log("Hooked the navigator line routine at 0x%llX.", core::hex(play_line));
+        core::writeLog("Could not find the navigator line routine (unsupported game version, or "
+                       "another mod has replaced it). Critical-hit, knockdown and weakness-hint "
+                       "lines will not be silenced.");
+    } else if (core::createHook(play_line, onPlayNavigatorLine, &Orig.playNavigatorLine) &&
+               core::enableHook(play_line)) {
+        core::writeLog("Hooked the navigator line routine at 0x%llX.", core::hex(play_line));
     }
 
-    uint8_t* makoto_check = core::find_pattern(MAKOTO_GIVES_ANALYSIS_SIGNATURE);
+    uint8_t *makoto_check = core::findPattern(game::makoto_gives_analysis_signature);
     if (makoto_check == nullptr) {
-        core::write_log("Could not find the Makoto analysis check; analysis comments are "
-                        "attributed to the navigator.");
+        core::writeLog("Could not find the Makoto analysis check; analysis comments are "
+                       "attributed to the navigator.");
     }
-    makoto_gives_analysis = reinterpret_cast<MakotoGivesAnalysisFn*>(makoto_check);
+    makotoGivesAnalysis = reinterpret_cast<game::MakotoGivesAnalysisFunction *>(makoto_check);
 }
 
 
-// `mod::set_suspended` restores the game's line routine and event handlers while the mod is
-// suspended, and replaces them again when it resumes. The tags are cleared on suspend; the
-// game could free tagged lines while the hook is off.
-void mod::set_suspended(bool is_suspended)
-{
+// `mod::setSuspended` restores the game's routines while suspended and replaces them on resume;
+// the tags are cleared, because the game could free tagged lines while the hook is off.
+void mod::setSuspended(bool is_suspended) {
     if (is_suspended) {
-        core::set_hooks_enabled(false);
-        set_slots_patched(navigators, false);
-        clear_tags(tag_table);
+        core::setHooksEnabled(false);
+        setSlotsPatched(Navigators, false);
+        clearTags(QueuedTags);
     } else {
-        set_slots_patched(navigators, true);
-        core::set_hooks_enabled(true);
+        setSlotsPatched(Navigators, true);
+        core::setHooksEnabled(true);
     }
 }

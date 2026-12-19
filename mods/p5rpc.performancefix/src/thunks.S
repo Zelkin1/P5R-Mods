@@ -8,8 +8,8 @@
 # At entry rsp+0x28/0x30/0x38 hold the source and the two pitches, and the caller's
 # [rsp+0x50] / [rsp+0x70] is at entry rsp+0x58 / rsp+0x78.
 
-    .globl upload_trimmed_entry
-upload_trimmed_entry:
+    .globl uploadTrimmedEntry
+uploadTrimmedEntry:
     sub rsp, 0x48
     mov rax, [rsp + 0x70]
     mov [rsp + 0x20], rax
@@ -18,12 +18,12 @@ upload_trimmed_entry:
     mov eax, [rsp + 0x80]
     mov [rsp + 0x30], rax
     mov [rsp + 0x38], rbp
-    call upload_trimmed
+    call uploadTrimmed
     add rsp, 0x48
     ret
 
-    .globl upload_small_single_entry
-upload_small_single_entry:
+    .globl uploadSmallSingleEntry
+uploadSmallSingleEntry:
     sub rsp, 0x58
     mov rax, [rsp + 0x80]
     mov [rsp + 0x20], rax
@@ -35,12 +35,12 @@ upload_small_single_entry:
     lea rax, [rsp + 0xB0]
     mov [rsp + 0x40], rax
     mov qword ptr [rsp + 0x48], 0
-    call upload_small
+    call uploadSmall
     add rsp, 0x58
     ret
 
-    .globl upload_small_loop_entry
-upload_small_loop_entry:
+    .globl uploadSmallLoopEntry
+uploadSmallLoopEntry:
     sub rsp, 0x58
     mov rax, [rsp + 0x80]
     mov [rsp + 0x20], rax
@@ -52,14 +52,14 @@ upload_small_loop_entry:
     lea rax, [rsp + 0xD0]
     mov [rsp + 0x40], rax
     mov qword ptr [rsp + 0x48], 1
-    call upload_small
+    call uploadSmall
     add rsp, 0x58
     ret
 
 # The game's sound-slot release calls `criAtomExAcb_Release` with the slot at `rsi + r14`;
-# `release_sound_bank` needs the slot to read its type.
+# `releaseSoundBank` needs the slot to read its type.
 
-    .globl release_sound_bank_entry
-release_sound_bank_entry:
+    .globl releaseSoundBankEntry
+releaseSoundBankEntry:
     lea rdx, [rsi + r14]
-    jmp release_sound_bank
+    jmp releaseSoundBank

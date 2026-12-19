@@ -8,21 +8,21 @@ entry points that a function installs as hooks or calls. A helper shows its call
 first place.
 
 ```
-core/mod_main.cpp -- mod::start, mod::apply_settings, mod::set_suspended --> confidant_toggles.cpp   (from outside the folder)
-confidant_toggles.cpp -- enable_hook, set_hooks_enabled, create_hook, find_pattern, write_log, hex, write_code, Settings::get_bool --> core/
-includes: confidant_toggles.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, core/mod_main.h, switches.h
+core/mod_main.cpp -- mod::start, mod::applySettings, mod::setSuspended --> confidant_toggles.cpp   (from outside the folder)
+confidant_toggles.cpp -- enableHook, setHooksEnabled, createHook, findPattern, writeLog, hex, writeCode, getBool --> core/
+includes: confidant_toggles.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, core/mod_main.h, game.h, switches.h
 ```
 
 ## confidant_toggles.cpp: turns confidant abilities, Showtimes, and the Futaba takeover off
 
 ```
-on_cmm_check_enable_func: disabled_abilities, original_cmm_check_enable_func
-on_get_showtime_index: original_get_showtime_index, disabled_showtimes
-mod::start: futaba_takeover_immediate, original_cmm_check_enable_func, original_get_showtime_index -- find_pattern (core), write_log (core), hex (core)
-  `-- hook_check -- find_pattern (core), write_log (core), create_hook (core), enable_hook (core), hex (core)
-  (installs or calls mod::apply_settings, on_cmm_check_enable_func, on_get_showtime_index)
-mod::apply_settings: disabled_abilities, disabled_showtimes, is_takeover_on, futaba_takeover_immediate, is_suspended -- Settings::get_bool (core), write_log (core)
-  `-- set_futaba_takeover -- write_code (core)
-mod::set_suspended: is_suspended, futaba_takeover_immediate, is_takeover_on -- set_hooks_enabled (core)
-  `-- set_futaba_takeover
+onCmmCheckEnableFunc: DisabledAbilities, Orig
+onGetShowtimeIndex: Orig, DisabledShowtimes
+mod::start: FutabaTakeoverImmediate, Orig -- findPattern (core), writeLog (core), hex (core)
+  `-- hookCheck -- findPattern (core), writeLog (core), createHook (core), enableHook (core), hex (core)
+  (installs or calls mod::applySettings, onCmmCheckEnableFunc, onGetShowtimeIndex)
+mod::applySettings: DisabledAbilities, DisabledShowtimes, IsTakeoverOn, FutabaTakeoverImmediate, IsSuspended -- getBool (core), writeLog (core)
+  `-- setFutabaTakeover -- writeCode (core)
+mod::setSuspended: IsSuspended, FutabaTakeoverImmediate, IsTakeoverOn -- setHooksEnabled (core)
+  `-- setFutabaTakeover
 ```

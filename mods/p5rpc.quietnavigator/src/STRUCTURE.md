@@ -8,68 +8,66 @@ entry points that a function installs as hooks or calls. A helper shows its call
 first place.
 
 ```
-core/mod_main.cpp -- mod::start, mod::apply_settings, mod::set_suspended --> quiet_navigator.cpp   (from outside the folder)
-quiet_navigator.cpp -- rtti::find_vtable --> rtti.cpp
-quiet_navigator.cpp -- enable_hook, set_hooks_enabled, create_hook, find_pattern, read_at, write_log, hex, exchange_pointer, Settings::find, Settings::get_bool --> core/
-rtti.cpp -- game_image, read_i32 --> core/
-includes: quiet_navigator.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, core/mod_main.h, rtti.h
+core/mod_main.cpp -- mod::start, mod::applySettings, mod::setSuspended --> quiet_navigator.cpp   (from outside the folder)
+quiet_navigator.cpp -- rtti::findVtable --> rtti.cpp
+quiet_navigator.cpp -- enableHook, setHooksEnabled, createHook, findPattern, writeLog, hex, exchangePointer, getBool --> core/
+rtti.cpp -- gameImage, readI32 --> core/
+includes: game.h -> core/image.h
+includes: quiet_navigator.cpp -> core/hook.h, core/image.h, core/log.h, core/memory.h, core/mod_main.h, game.h, rtti.h
 includes: rtti.cpp -> rtti.h, core/image.h
 ```
 
 ## quiet_navigator.cpp: silences the navigator lines that the user turns off
 
 ```
-on_analysis: navigators, filter_bits, makoto_gives_analysis, tag_table -- write_log (core)
-  |-- find_class -- read_at (core)
-  |-- get_kind_bit
-  |-- is_silenced
-  |   |-- get_kind_bit
-  |   `-- get_speaker_bit
-  |-- get_speaker_name
-  `-- clear_tags
-on_party_status
-  `-- on_queued_event: navigators, tag_table -- read_at (core)
-      |-- find_class
-      `-- read_message_id -- read_at (core)
-on_knockdown
-  `-- on_queued_event
-on_critical_hit
-  `-- on_queued_event
-on_baton_pass
-  `-- on_queued_event
-on_play_navigator_line: tag_table, filter_bits, original_play_navigator_line -- read_at (core), write_log (core)
-  |-- is_not_started -- read_at (core)
-  |-- read_message_id
-  |-- find_tagged_kind -- Settings::find (core)
-  |-- find_silenced_kind
-  |   `-- is_silenced
-  |-- remove_tag
-  |-- get_speaker_name
-  `-- get_kind_name
-mod::apply_settings: filter_bits -- Settings::get_bool (core), write_log (core)
-  |-- get_kind_bit
-  |-- get_speaker_bit
-  `-- describe_filter
-      |-- get_kind_bit
-      |-- get_kind_name
-      |-- get_speaker_bit
-      |-- get_speaker_name
-      `-- format_list
-mod::start: navigators, original_play_navigator_line, makoto_gives_analysis -- rtti::find_vtable (rtti.cpp), write_log (core), find_pattern (core), create_hook (core), enable_hook (core), hex (core)
-  |-- get_slot_address
-  `-- set_slots_patched -- exchange_pointer (core), write_log (core), hex (core)
-      `-- get_slot_address
-  (installs or calls mod::apply_settings, on_play_navigator_line)
-mod::set_suspended: navigators, tag_table -- set_hooks_enabled (core)
-  |-- set_slots_patched
-  `-- clear_tags
+onAnalysis: Navigators, FilterBits, makotoGivesAnalysis, QueuedTags -- writeLog (core)
+  |-- findClass
+  |-- getKindBit
+  |-- isSilenced
+  |   |-- getKindBit
+  |   `-- getSpeakerBit
+  |-- getSpeakerName
+  `-- clearTags
+onPartyStatus
+  `-- onQueuedEvent: Navigators, QueuedTags
+      `-- findClass
+onKnockdown
+  `-- onQueuedEvent
+onCriticalHit
+  `-- onQueuedEvent
+onBatonPass
+  `-- onQueuedEvent
+onPlayNavigatorLine: QueuedTags, FilterBits, Orig -- writeLog (core)
+  |-- findTaggedKind
+  |-- findSilencedKind
+  |   `-- isSilenced
+  |-- removeTag
+  |-- getSpeakerName
+  `-- getKindName
+mod::applySettings: FilterBits -- getBool (core), writeLog (core)
+  |-- getKindBit
+  |-- getSpeakerBit
+  `-- describeFilter
+      |-- getKindBit
+      |-- getKindName
+      |-- getSpeakerBit
+      |-- getSpeakerName
+      `-- formatList
+mod::start: Navigators, Orig, makotoGivesAnalysis -- rtti::findVtable (rtti.cpp), writeLog (core), findPattern (core), createHook (core), enableHook (core), hex (core)
+  |-- getSlotAddress
+  `-- setSlotsPatched -- exchangePointer (core), writeLog (core), hex (core)
+      `-- getSlotAddress
+  (installs or calls mod::applySettings, onPlayNavigatorLine)
+mod::setSuspended: Navigators, QueuedTags -- setHooksEnabled (core)
+  |-- setSlotsPatched
+  `-- clearTags
 ```
 
 ## rtti.cpp: finds the vtable of a game class from its RTTI name
 
 ```
-find_vtable -- game_image (core), read_i32 (core)
-  |-- find_data_sections
-  |-- find_in_sections
-  `-- to_rva
+findVtable -- gameImage (core), readI32 (core)
+  |-- findDataSections
+  |-- findInSections
+  `-- toRva
 ```

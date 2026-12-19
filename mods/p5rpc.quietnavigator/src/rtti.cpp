@@ -11,58 +11,53 @@
 
 namespace {
 
-// Offsets in the x64 MSVC RTTI records. A TypeDescriptor starts with its vtable pointer and a
-// reserved pointer, then holds the name. A CompleteObjectLocator starts with a signature (1 on
-// x64), the vtable offset in the object, and the constructor displacement offset, followed by
-// the TypeDescriptor RVA, the class hierarchy RVA, and the locator's own RVA.
-const int TYPE_DESCRIPTOR_NAME_OFFSET = 0x10;
-const int LOCATOR_TYPE_DESCRIPTOR_OFFSET = 12;
-const int LOCATOR_SELF_OFFSET = 0x14;
-const size_t LOCATOR_PATTERN_SIZE = 16;    // signature, two offsets, and TypeDescriptor RVA
-const uint8_t LOCATOR_SIGNATURE = 1;       // x64 locators hold image-relative RVAs
+// Offsets in the x64 MSVC RTTI records: TypeDescriptor and CompleteObjectLocator.
+constexpr int type_descriptor_name_offset = 0x10;         // after vtable and reserved pointers
+constexpr int locator_type_descriptor_offset = 12;        // after signature and two offsets
+constexpr int locator_self_offset = 0x14;                 // after the class hierarchy RVA
+constexpr size_t locator_pattern_size = 16;               // up to the TypeDescriptor RVA
+constexpr uint8_t locator_signature = 1;                  // x64: image-relative RVAs
 
 // A memory range of a PE section in the loaded game image.
 struct Section {
-    uint8_t* start;
+    uint8_t *start;
     size_t length;
 };
 
 
-// `find_data_sections` lists the readable, non-executable sections of the image loaded at `base`,
+// `findDataSections` lists the readable, non-executable sections of the image loaded at `base`,
 // where MSVC stores the RTTI records and vtables.
-std::vector<Section> find_data_sections(uint8_t* base)
-{
+std::vector<Section> findDataSections(uint8_t *base) {
     // The DOS header at the start of the image holds the offset of the PE headers in
     // `e_lfanew`.
-    auto* dos_header = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    auto* nt_headers = reinterpret_cast<IMAGE_NT_HEADERS64*>(&base[dos_header->e_lfanew]);
-    IMAGE_SECTION_HEADER* headers = IMAGE_FIRST_SECTION(nt_headers);
+    auto *DosHeader = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+    auto *NtHeaders = reinterpret_cast<IMAGE_NT_HEADERS64 *>(&base[DosHeader->e_lfanew]);
+    IMAGE_SECTION_HEADER *Headers = IMAGE_FIRST_SECTION(NtHeaders);
 
-    std::vector<Section> sections;
-    for (int index = 0; index < nt_headers->FileHeader.NumberOfSections; index++) {
-        const IMAGE_SECTION_HEADER& header = headers[index];
-        bool is_readable = (header.Characteristics & IMAGE_SCN_MEM_READ) != 0;
-        bool is_executable = (header.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-        if (is_readable && !is_executable && header.Misc.VirtualSize > 0) {
-            sections.push_back({
-                .start = base + header.VirtualAddress,
-                .length = header.Misc.VirtualSize,
+    std::vector<Section> Sections;
+    for (int index = 0; index < NtHeaders->FileHeader.NumberOfSections; index++) {
+        const IMAGE_SECTION_HEADER &Header = Headers[index];
+        bool is_readable = (Header.Characteristics & IMAGE_SCN_MEM_READ) != 0;
+        bool is_executable = (Header.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+        if (is_readable && !is_executable && Header.Misc.VirtualSize > 0) {
+            Sections.push_back({
+                .start = base + Header.VirtualAddress,
+                .length = Header.Misc.VirtualSize,
             });
         }
     }
-    return sections;
+    return Sections;
 }
 
 
-// `find_in_sections` returns the address of the first match of `bytes` in `sections`, or
+// `findInSections` returns the address of the first match of `bytes` in `sections`, or
 // nullptr when there is none.
-uint8_t* find_in_sections(const std::vector<Section>& sections, const void* bytes, size_t size)
-{
-    const auto* pattern = static_cast<const uint8_t*>(bytes);
+uint8_t *findInSections(const std::vector<Section> &sections, const void *bytes, size_t size) {
+    const auto *pattern = static_cast<const uint8_t *>(bytes);
     std::boyer_moore_horspool_searcher searcher(pattern, pattern + size);
-    for (const Section& section : sections) {
-        uint8_t* section_end = section.start + section.length;
-        uint8_t* found = std::search(section.start, section_end, searcher);
+    for (const Section &Scanned : sections) {
+        uint8_t *section_end = Scanned.start + Scanned.length;
+        uint8_t *found = std::search(Scanned.start, section_end, searcher);
         if (found != section_end) {
             return found;
         }
@@ -71,54 +66,50 @@ uint8_t* find_in_sections(const std::vector<Section>& sections, const void* byte
 }
 
 
-// `to_rva` returns the RVA of `address`: its offset from `base`, the start of the game image.
-int32_t to_rva(const uint8_t* address, const uint8_t* base)
-{
+// `toRva` returns the RVA of `address`: its offset from `base`, the start of the game image.
+int32_t toRva(const uint8_t *address, const uint8_t *base) {
     int32_t rva = static_cast<int32_t>(address - base);
     return rva;
 }
 
-}
+}        // --------------------- END namespace ---------------------
 
 
-// `rtti::find_vtable` follows the RTTI records in the data sections; the protected game code cannot
-// be searched. The name leads to its TypeDescriptor, then to the CompleteObjectLocator that
-// holds the TypeDescriptor RVA, and then to the vtable stored right after a locator pointer.
-uint8_t* rtti::find_vtable(const char* type_name)
-{
-    uint8_t* base = core::game_image().base;
-    std::vector<Section> sections = find_data_sections(base);
+// `rtti::findVtable` follows the RTTI records in the data sections (the game code is protected):
+// type name, TypeDescriptor, CompleteObjectLocator, then the vtable right after a locator pointer.
+uint8_t *rtti::findVtable(const char *type_name) {
+    uint8_t *base = core::gameImage().base;
+    std::vector<Section> Sections = findDataSections(base);
 
     // Find the name with its terminating zero; a longer name with the same start would
     // otherwise match.
-    uint8_t* name = find_in_sections(sections, type_name, strlen(type_name) + 1);
+    uint8_t *name = findInSections(Sections, type_name, std::strlen(type_name) + 1);
     if (name == nullptr) {
         return nullptr;
     }
 
     // MSVC RTTI records on x64 refer to each other by RVA, the offset from the image base.
-    int32_t name_rva = to_rva(name, base);
-    int32_t type_descriptor_rva = name_rva - TYPE_DESCRIPTOR_NAME_OFFSET;
+    int32_t name_rva = toRva(name, base);
+    int32_t type_descriptor_rva = name_rva - type_descriptor_name_offset;
 
     // Both offsets are zero in the pattern; only the locator for the primary vtable of the
     // complete object matches. The self RVA check rejects a chance match of the 16 bytes.
-    uint8_t locator_pattern[LOCATOR_PATTERN_SIZE] = {LOCATOR_SIGNATURE};
-    memcpy(&locator_pattern[LOCATOR_TYPE_DESCRIPTOR_OFFSET], &type_descriptor_rva,
-           sizeof type_descriptor_rva);
-    uint8_t* locator = find_in_sections(sections, locator_pattern, sizeof locator_pattern);
+    uint8_t locator_pattern[locator_pattern_size] = {locator_signature};
+    std::memcpy(&locator_pattern[locator_type_descriptor_offset], &type_descriptor_rva,
+                sizeof type_descriptor_rva);
+    uint8_t *locator = findInSections(Sections, locator_pattern, sizeof locator_pattern);
     if (locator == nullptr) {
         return nullptr;
     }
-    int32_t locator_rva = to_rva(locator, base);
-    if (core::read_i32(&locator[LOCATOR_SELF_OFFSET]) != locator_rva) {
+    int32_t locator_rva = toRva(locator, base);
+    if (core::readI32(&locator[locator_self_offset]) != locator_rva) {
         return nullptr;
     }
 
-    // The slot before the vtable holds the locator's absolute address. P5R.exe has no base
-    // relocations and always loads at its ImageBase (0x140000000), so that the stored address is
-    // the address of the locator in memory.
+    // The slot before the vtable holds the locator's absolute address, valid because P5R.exe has
+    // no relocations and always loads at its ImageBase (0x140000000).
     uint64_t locator_pointer = reinterpret_cast<uint64_t>(locator);
-    uint8_t* reference = find_in_sections(sections, &locator_pointer, sizeof locator_pointer);
+    uint8_t *reference = findInSections(Sections, &locator_pointer, sizeof locator_pointer);
     if (reference == nullptr) {
         return nullptr;
     }

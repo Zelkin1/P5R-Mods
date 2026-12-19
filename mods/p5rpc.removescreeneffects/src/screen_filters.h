@@ -8,16 +8,16 @@
 namespace blur {
 
 void install();
-void set_removed(bool is_sprint_removed, bool is_turn_removed, bool is_leap_removed);
+void setRemoved(bool is_sprint_removed, bool is_turn_removed, bool is_leap_removed);
 
 }
 
 // Screen filters (filters.cpp): the low security effect of Palaces.
 namespace filters {
 
-// `install_low_security_effect` hooks the draw of the Palace security effect and its noise blur.
-void install_low_security_effect();
+// `installLowSecurityEffect` hooks the draw of the Palace security effect and its noise blur.
+void installLowSecurityEffect();
 
-void set_low_security_effect_removed(bool is_removed);
+void setLowSecurityEffectRemoved(bool is_removed);
 
 }

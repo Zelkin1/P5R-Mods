@@ -12,6 +12,7 @@
 #include "core/image.h"
 #include "core/log.h"
 #include "dlss.h"
+#include "game.h"
 
 // Camera jitter for DLSS. A hook on the engine's constant upload adds the sub-pixel jitter to the
 // scene's view-projection constants, and fixes the previous transforms of objects attached to
@@ -21,165 +22,118 @@ namespace camera {
 
 namespace {
 
-using dlss::Jitter;
-using dlss::Size;
-
-// The engine's constant upload (0x1402B55C0), found by its first 44 bytes. It compares `data`
-// with the engine's CPU copy of the slot, and uploads and binds the slot only on a change.
-const char* const UPLOAD_PATTERN =
-    "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B 41 18 "
-    "44 8B A4 24 90 00 00 00 48 8D 58 30 48 63 EA";
-
-// Upload arguments for the vertex constants that the mod changes. A register holds one float4,
-// and an engine constant buffer holds at most 0x1C00 bytes.
-const int VERTEX_STAGE = 0;
-const int TRANSFORM_SLOT = 1;
-const int VIEW_PROJECTION_SLOT = 2;
-const uint32_t REGISTER_BYTES = 16;
-const uint32_t MAX_REGISTERS = 0x1C00 / REGISTER_BYTES;
-
-// The upload's `renderer + 0x18` points to the device state, and the device state holds the
-// engine's context pointer at offset 0x10.
-const int DEVICE_STATE_OFFSET = 0x18;
-const int ENGINE_CONTEXT_OFFSET = 0x10;
-
 // Jitter phases at native resolution, and the Halton bases of the x and y jitter.
-const int BASE_JITTER_PHASES = 8;
-const uint32_t HALTON_X_BASE = 2;
-const uint32_t HALTON_Y_BASE = 3;
+constexpr int base_jitter_phases = 8;
+constexpr uint32_t halton_x_base = 2;
+constexpr uint32_t halton_y_base = 3;
 
-// The transform tables use open addressing with linear probing. They take no new keys past 3/4
-// load; otherwise, probes would grow long, and a full table would make `find_slot` loop forever.
-const int TABLE_SIZE = 4096;
-const int TABLE_LOAD_LIMIT = TABLE_SIZE * 3 / 4;
+// Slots per transform table; new keys stop at 3/4 load, so that probes stay short and end.
+constexpr int table_size = 4096;
+constexpr int table_load_limit = table_size * 3 / 4;
 
-// Mixing constants for `hash_matrix`: the first multiplier of the MurmurHash3 finalizer, and the
-// 64-bit golden ratio as the seed.
-const uint64_t HASH_MULTIPLIER = 0xFF51AFD7ED558CCD;
-const uint64_t HASH_SEED = 0x9E3779B97F4A7C15;
+// `hashMatrix` mixing: MurmurHash3 finalizer multiplier, and the 64-bit golden ratio as seed.
+constexpr uint64_t hash_multiplier = 0xFF51AFD7ED558CCD;
+constexpr uint64_t hash_seed = 0x9E3779B97F4A7C15;
 
-// An arbitrary GUID for the private-data mark on the scene context. Wrapped contexts (such as
-// ReShade's) forward private data to the real context, and the mark then identifies the scene
-// context through either pointer.
-const GUID SCENE_CONTEXT_GUID = {
-    0x6d1c2a4e, 0x93b7, 0x4f20, {0x8a, 0x5e, 0x1f, 0x3c, 0x77, 0x0b, 0xd2, 0x41}};
+// Arbitrary GUID that marks the scene context, also through wrappers that forward private data.
+constexpr GUID scene_context_guid = {0x6d1c2a4e,
+                                     0x93b7,
+                                     0x4f20,
+                                     {0x8a, 0x5e, 0x1f, 0x3c, 0x77, 0x0b, 0xd2, 0x41}};
 
-// A 4x4 matrix, indexed `m[row][column]`. The engine stores its matrices transposed.
-struct Matrix {
-    float m[4][4];
-};
-
-constexpr Matrix IDENTITY = {{
+constexpr game::Matrix identity = {{
     {1, 0, 0, 0},
     {0, 1, 0, 0},
     {0, 0, 1, 0},
     {0, 0, 0, 1},
 }};
 
-// The vertex constants at slot 2 (`GFD_VSCONST_VIEWPROJ` in Luma), 208 bytes.
-struct ViewProjection {
-    Matrix view_projection;
-    Matrix view;
-    float eye_position[4];
-    Matrix previous_view_projection;
-};
-
-// The vertex constants at slot 1 (`GFD_VSCONST_TRANSFORM` in Luma). For objects attached to
-// bones, the engine fills `previous_local_to_world` with the transform of the next frame.
-struct Transform {
-    Matrix local_to_world;
-    Matrix previous_local_to_world;
-};
-
-// A hash table from the hash of a predicted transform to the current transform uploaded with it.
-// A key of 0 marks an empty bucket.
+// Hash of a predicted transform to the current transform uploaded with it; key 0: empty bucket.
 struct TransformTable {
-    uint64_t keys[TABLE_SIZE];
-    Matrix values[TABLE_SIZE];
+    uint64_t keys[table_size];
+    game::Matrix values[table_size];
     int count;
 };
 
 // A copy of the constants of one upload. TODO: confirm why `data` needs 16-byte alignment.
 struct Upload {
-    uint8_t* renderer;
+    uint8_t *renderer;
     uint32_t register_count;
-    alignas(16) uint8_t data[MAX_REGISTERS * REGISTER_BYTES];
+    alignas(16) uint8_t data[game::max_registers * game::register_bytes];
 };
 
-using UploadFunction = uint64_t (*)(uint8_t* renderer, int stage, int slot, const void* data,
-                                    uint32_t register_count);
+// Original game functions that the hooks replace; each one is null until its hook exists.
+struct Originals {
+    game::UploadFunction upload;
+};
 
-UploadFunction original_upload = nullptr;
+constinit Originals Orig = {};
+constinit dlss::Jitter FrameJitter = {};        // jitter of the current scene, in pixels
+constinit dlss::Size MotionSize = {};           // render size of the motion vectors
 
-// The context that `begin_gbuffer` received, and the last engine context pointers that
-// `is_scene_renderer` found to be the scene context or another context.
-std::atomic<ID3D11DeviceContext*> scene_context = nullptr;
-std::atomic<void*> scene_engine_context = nullptr;
-std::atomic<void*> other_engine_context = nullptr;
-std::atomic<bool> is_motion_fix_on = true;
+// Slot 2 constants: the most recent upload, and the changed copies passed to the engine.
+constinit Upload LatestViewProjection = {};
+constinit Upload JitteredUpload = {};
+constinit Upload FixedUpload = {};
 
-// Scene state, set by `begin_gbuffer` and the end functions.
-bool is_jitter_active = false;       // the scene is upscaled, and slot 2 uploads get the jitter
-bool is_in_gbuffer_pass = false;     // the g-buffer pass is being recorded
-bool has_jittered_upload = false;    // slot 2 got jittered constants in this scene
-bool is_upload_jittered = false;     // the last slot 2 upload was jittered
-Jitter jitter = {};                  // in pixels
-Size motion_size = {};               // render size of the motion vectors
-uint32_t frame_index = 0;            // counts the upscaled frames, for the jitter sequence
+// Transforms stored in the g-buffer pass of the current frame and of the previous frame.
+constinit TransformTable Transforms[2] = {};
 
-// `latest_view_projection` keeps the last slot 2 constants for `on_first_gbuffer_draw`. The other
-// two hold the changed constants that the hook passes to the engine.
-Upload latest_view_projection = {};
-Upload jittered_upload = {};
-Upload fixed_upload = {};
+// The scene context, and the engine contexts most recently classified by `isSceneRenderer`.
+constinit std::atomic<ID3D11DeviceContext *> SceneContext = nullptr;
+constinit std::atomic<void *> SceneEngineContext = nullptr;
+constinit std::atomic<void *> OtherEngineContext = nullptr;
+constinit std::atomic<bool> IsMotionFixOn = true;
 
-// The transforms stored in the g-buffer pass of this frame and of the previous frame.
-TransformTable tables[2] = {};
-TransformTable* current_transforms = &tables[0];
-TransformTable* previous_transforms = &tables[1];
+// Scene state, set by `beginGbuffer` and the end functions.
+constinit bool IsJitterActive = false;           // slot 2 uploads are jittered (upscaled scene)
+constinit bool IsInGbufferPass = false;          // the g-buffer pass is being recorded
+constinit bool HasJitteredUpload = false;        // a slot 2 upload in the scene was jittered
+constinit bool IsUploadJittered = false;         // the most recent slot 2 upload was jittered
+constinit uint32_t FrameIndex = 0;               // upscaled frame count, for the jitter sequence
+
+// The entries of `Transforms` for the current frame and the previous frame.
+constinit TransformTable *CurrentTransforms = &Transforms[0];
+constinit TransformTable *PreviousTransforms = &Transforms[1];
 
 
-// `multiply` returns the matrix product `left * right`.
-Matrix multiply(const Matrix& left, const Matrix& right)
-{
-    Matrix result = {};
+// `multiply` returns the matrix product `Left * Right`.
+game::Matrix multiply(const game::Matrix &Left, const game::Matrix &Right) {
+    game::Matrix Result = {};
     for (int row = 0; row < 4; row++) {
         for (int column = 0; column < 4; column++) {
             float sum = 0;
             for (int k = 0; k < 4; k++) {
-                sum += left.m[row][k] * right.m[k][column];
+                sum += Left.m[row][k] * Right.m[k][column];
             }
-            result.m[row][column] = sum;
+            Result.m[row][column] = sum;
         }
     }
-    return result;
+    return Result;
 }
 
 
-// `transpose` returns the transpose of `matrix`.
-Matrix transpose(const Matrix& matrix)
-{
-    Matrix result;
+// `transpose` returns the transpose of `Input`.
+game::Matrix transpose(const game::Matrix &Input) {
+    game::Matrix Result;
     for (int row = 0; row < 4; row++) {
         for (int column = 0; column < 4; column++) {
-            result.m[row][column] = matrix.m[column][row];
+            Result.m[row][column] = Input.m[column][row];
         }
     }
-    return result;
+    return Result;
 }
 
 
-// `invert` returns the inverse of `matrix`, by Gauss-Jordan elimination with partial pivoting.
-// It works in double precision: the view matrices hold world positions of several thousand
-// units, and float elimination would lose the sub-pixel jitter.
-Matrix invert(const Matrix& matrix)
-{
-    // The augmented matrix: `matrix` in columns 0-3 and the identity in columns 4-7. The
+// `invert` returns the inverse of `Input` by Gauss-Jordan elimination with partial pivoting, in
+// double precision: in float, world positions in the thousands would hide the sub-pixel jitter.
+game::Matrix invert(const game::Matrix &Input) {
+    // The augmented matrix: `Input` in columns 0-3 and the identity in columns 4-7. The
     // elimination turns the left half into the identity, and the right half into the inverse.
     double work[4][8];
     for (int row = 0; row < 4; row++) {
         for (int column = 0; column < 4; column++) {
-            work[row][column] = matrix.m[row][column];
+            work[row][column] = Input.m[row][column];
             work[row][column + 4] = row == column ? 1.0 : 0.0;
         }
     }
@@ -197,7 +151,7 @@ Matrix invert(const Matrix& matrix)
 
         // Scale the pivot row to a pivot of 1, and clear the pivot column in the other rows.
         double scale = 1.0 / work[pivot][pivot];
-        for (double& value : work[pivot]) {
+        for (double &value : work[pivot]) {
             value *= scale;
         }
         for (int row = 0; row < 4; row++) {
@@ -211,41 +165,38 @@ Matrix invert(const Matrix& matrix)
         }
     }
 
-    Matrix result;
+    game::Matrix Result;
     for (int row = 0; row < 4; row++) {
         for (int column = 0; column < 4; column++) {
-            result.m[row][column] = static_cast<float>(work[row][column + 4]);
+            Result.m[row][column] = static_cast<float>(work[row][column + 4]);
         }
     }
-    return result;
+    return Result;
 }
 
 
-// `add_jitter` adds the jitter `offset` of the current frame, in pixels of `render_size`, to the
-// projection of both view-projections in `constants`, so that the motion vectors hold no jitter.
-void add_jitter(ViewProjection* constants, Jitter offset, Size render_size)
-{
-    // Split `view_projection = view * projection`, and recover the previous view from the
+// `addJitter` adds the jitter `Offset` of the current frame, in pixels of `RenderSize`, to the
+// projection of both view-projections in `Constants`, so that the motion vectors hold no jitter.
+void addJitter(game::ViewProjection *Constants, dlss::Jitter Offset, dlss::Size RenderSize) {
+    // Split `view_projection = View * Projection`, and recover the previous view from the
     // previous view-projection.
-    Matrix view = transpose(constants->view);
-    Matrix projection = multiply(invert(view), transpose(constants->view_projection));
-    Matrix previous_view = multiply(transpose(constants->previous_view_projection),
-                                    invert(projection));
+    game::Matrix View = transpose(Constants->view);
+    game::Matrix Projection = multiply(invert(View), transpose(Constants->view_projection));
+    game::Matrix PreviousView =
+        multiply(transpose(Constants->previous_view_projection), invert(Projection));
 
-    // Row 2 multiplies the view depth. After the divide by `w`, its offsets shift every point by
-    // the same distance. NDC spans 2 across the render size, and one pixel is `2 / width`.
-    // The signs follow Luma.
-    projection.m[2][0] -= 2.0f * offset.x / render_size.width;
-    projection.m[2][1] += 2.0f * offset.y / render_size.height;
-    constants->view_projection = transpose(multiply(view, projection));
-    constants->previous_view_projection = transpose(multiply(previous_view, projection));
+    // Row 2 multiplies the view depth, so that after the divide by `w` it shifts every point by
+    // the same NDC distance; one pixel spans `2 / width` in NDC. The signs follow Luma.
+    Projection.m[2][0] -= 2.0f * Offset.x / RenderSize.width;
+    Projection.m[2][1] += 2.0f * Offset.y / RenderSize.height;
+    Constants->view_projection = transpose(multiply(View, Projection));
+    Constants->previous_view_projection = transpose(multiply(PreviousView, Projection));
 }
 
 
-// `compute_halton` returns element `index` of the Halton sequence in `base`, a value in [0, 1). It
+// `computeHalton` returns element `index` of the Halton sequence in `base`, a value in [0, 1). It
 // mirrors the digits of `index` in that base behind the radix point.
-float compute_halton(uint32_t index, uint32_t base)
-{
+float computeHalton(uint32_t index, uint32_t base) {
     float result = 0;
     float fraction = 1;
     while (index > 0) {
@@ -257,293 +208,273 @@ float compute_halton(uint32_t index, uint32_t base)
 }
 
 
-// `hash_matrix` hashes the 64 bytes of `matrix` as 8 words. It never returns 0: the transform
+// `hashMatrix` hashes the 64 bytes of `Input` as 8 words. It never returns 0: the transform
 // tables use 0 for empty slots.
-constexpr uint64_t hash_matrix(const Matrix& matrix)
-{
-    auto words = std::bit_cast<std::array<uint64_t, 8>>(matrix);
-    uint64_t hash = HASH_SEED;
+constexpr uint64_t hashMatrix(const game::Matrix &Input) {
+    auto words = std::bit_cast<std::array<uint64_t, 8>>(Input);
+    uint64_t hash = hash_seed;
     for (uint64_t word : words) {
-        hash = (hash ^ word) * HASH_MULTIPLIER;
+        hash = (hash ^ word) * hash_multiplier;
         hash ^= hash >> 32;
     }
     return hash != 0 ? hash : 1;
 }
 
 
-// Hash of the identity matrix; `upload_transform` passes identity transforms unchanged.
-constexpr uint64_t IDENTITY_HASH = hash_matrix(IDENTITY);
+// Hash of the identity matrix; `uploadTransform` passes identity transforms unchanged.
+constexpr uint64_t identity_hash = hashMatrix(identity);
 
 
-// `find_bucket` returns the bucket index of `key` in `table`, or the empty bucket where it would
-// go. It probes forward from bucket `key % TABLE_SIZE`.
-int find_bucket(const TransformTable& table, uint64_t key)
-{
-    int index = static_cast<int>(key % TABLE_SIZE);
-    while (table.keys[index] != 0 && table.keys[index] != key) {
-        index = (index + 1) % TABLE_SIZE;
+// `findBucket` returns the bucket index of `key` in `Table`, or the empty bucket where it would
+// go. It probes forward from bucket `key % table_size`.
+int findBucket(const TransformTable &Table, uint64_t key) {
+    int index = static_cast<int>(key % table_size);
+    while (Table.keys[index] != 0 && Table.keys[index] != key) {
+        index = (index + 1) % table_size;
     }
     return index;
 }
 
 
-// `store_transform` stores `value` under `key` in `table`, and replaces any value stored under
-// the same key. A table at `TABLE_LOAD_LIMIT` drops the value.
-void store_transform(TransformTable* table, uint64_t key, const Matrix& value)
-{
-    if (table->count >= TABLE_LOAD_LIMIT) {
+// `storeTransform` stores `Value` under `key` in `Table`, and replaces any value stored under
+// the same key. A table at `table_load_limit` drops the value.
+void storeTransform(TransformTable *Table, uint64_t key, const game::Matrix &Value) {
+    if (Table->count >= table_load_limit) {
         return;
     }
-    int index = find_bucket(*table, key);
-    if (table->keys[index] == 0) {
-        table->keys[index] = key;
-        table->count++;
+    int index = findBucket(*Table, key);
+    if (Table->keys[index] == 0) {
+        Table->keys[index] = key;
+        Table->count++;
     }
-    table->values[index] = value;
+    Table->values[index] = Value;
 }
 
 
-// `read_engine_context` reads the engine's `ID3D11DeviceContext*` for `renderer` through its device
-// state. With ReShade, the pointer is ReShade's wrapper, not the context that d3d11.dll sees.
-void* read_engine_context(uint8_t* renderer)
-{
-    uint8_t* device_state = core::read_at<uint8_t*>(renderer, DEVICE_STATE_OFFSET);
-    return core::read_at<void*>(device_state, ENGINE_CONTEXT_OFFSET);
-}
-
-
-// `is_scene_renderer` tells whether `renderer` records into the scene context. The engine's
-// pointer may be a wrapper, and is matched by the private-data mark. The last scene and other
-// pointers are cached; otherwise, each upload would query the private data.
-bool is_scene_renderer(uint8_t* renderer)
-{
-    // A null engine pointer would match the scene cache after `mark_scene_context` clears it.
-    void* engine_context = read_engine_context(renderer);
-    if (engine_context == scene_engine_context.load(std::memory_order_relaxed)) {
+// `isSceneRenderer` tells whether `renderer` records into the scene context, matched by its
+// private-data mark through wrappers; the most recent results are cached to skip the query.
+bool isSceneRenderer(uint8_t *renderer) {
+    // A null engine pointer would match the scene cache after `markSceneContext` clears it.
+    void *engine_context = game::readEngineContext(renderer);
+    if (engine_context == SceneEngineContext.load(std::memory_order_relaxed)) {
         return engine_context != nullptr;
     }
-    ID3D11DeviceContext* scene = scene_context.load(std::memory_order_relaxed);
-    if (scene == nullptr ||
-        engine_context == other_engine_context.load(std::memory_order_relaxed)) {
+    ID3D11DeviceContext *scene = SceneContext.load(std::memory_order_relaxed);
+    if (scene == nullptr || engine_context == OtherEngineContext.load(std::memory_order_relaxed)) {
         return false;
     }
 
     // Read the mark through the engine's pointer, and cache the result.
-    ID3D11DeviceContext* marked = nullptr;
+    ID3D11DeviceContext *marked = nullptr;
     UINT mark_bytes = sizeof marked;
-    auto* context = static_cast<ID3D11DeviceContext*>(engine_context);
-    bool is_scene =
-        SUCCEEDED(context->GetPrivateData(SCENE_CONTEXT_GUID, &mark_bytes, &marked)) &&
-        marked == scene;
-    std::atomic<void*>& cache = is_scene ? scene_engine_context : other_engine_context;
+    auto *context = static_cast<ID3D11DeviceContext *>(engine_context);
+    bool is_scene = SUCCEEDED(context->GetPrivateData(scene_context_guid, &mark_bytes, &marked)) &&
+                    marked == scene;
+    std::atomic<void *> &cache = is_scene ? SceneEngineContext : OtherEngineContext;
     cache.store(engine_context, std::memory_order_relaxed);
     return is_scene;
 }
 
 
-// `upload_view_projection` uploads the view-projection constants at slot 2, jittered while
-// `is_jitter_active` is set, and stores a copy of them for `on_first_gbuffer_draw`.
-uint64_t upload_view_projection(uint8_t* renderer, const void* data, uint32_t register_count)
-{
-    // `on_first_gbuffer_draw` passes the stored copy itself, and a copy onto itself would be an
+// `uploadViewProjection` uploads the view-projection constants at slot 2, jittered while
+// `IsJitterActive` is set, and stores a copy of them for `onFirstGbufferDraw`.
+uint64_t uploadViewProjection(uint8_t *renderer, const void *data, uint32_t register_count) {
+    // `onFirstGbufferDraw` passes the stored copy itself, and a copy onto itself would be an
     // overlapping `memcpy`. The copy is capped at the size of `Upload::data`.
-    uint32_t byte_count = std::min(register_count, MAX_REGISTERS) * REGISTER_BYTES;
-    if (data != latest_view_projection.data) {
-        latest_view_projection.renderer = renderer;
-        latest_view_projection.register_count = register_count;
-        memcpy(latest_view_projection.data, data, byte_count);
+    uint32_t byte_count = std::min(register_count, game::max_registers) * game::register_bytes;
+    if (data != LatestViewProjection.data) {
+        LatestViewProjection.renderer = renderer;
+        LatestViewProjection.register_count = register_count;
+        std::memcpy(LatestViewProjection.data, data, byte_count);
     }
 
-    // A smaller upload would not hold all of `ViewProjection`.
-    bool is_jittered = is_jitter_active && byte_count >= sizeof(ViewProjection);
-    is_upload_jittered = is_jittered;
+    // A smaller upload would not hold all of `game::ViewProjection`.
+    bool is_jittered = IsJitterActive && byte_count >= sizeof(game::ViewProjection);
+    IsUploadJittered = is_jittered;
     if (!is_jittered) {
-        return original_upload(renderer, VERTEX_STAGE, VIEW_PROJECTION_SLOT, data,
-                               register_count);
+        return Orig.upload(renderer, game::vertex_stage, game::view_projection_slot, data,
+                           register_count);
     }
 
-    memcpy(jittered_upload.data, data, byte_count);
-    add_jitter(reinterpret_cast<ViewProjection*>(jittered_upload.data), jitter, motion_size);
-    has_jittered_upload = true;
-    return original_upload(renderer, VERTEX_STAGE, VIEW_PROJECTION_SLOT, jittered_upload.data,
-                           register_count);
+    std::memcpy(JitteredUpload.data, data, byte_count);
+    addJitter(reinterpret_cast<game::ViewProjection *>(JitteredUpload.data), FrameJitter,
+              MotionSize);
+    HasJitteredUpload = true;
+    return Orig.upload(renderer, game::vertex_stage, game::view_projection_slot,
+                       JitteredUpload.data, register_count);
 }
 
 
-// `upload_transform` fixes the previous transform of objects attached to bones, as Luma does.
-// Their real previous transform was current in the previous frame, and that frame stored it
-// under the hash of the transform it predicted for the current frame.
-uint64_t upload_transform(uint8_t* renderer, const void* data, uint32_t register_count)
-{
+// `uploadTransform` fixes the previous transform of objects attached to bones, as Luma does: the
+// previous frame stored their real one under the hash of the transform it predicted.
+uint64_t uploadTransform(uint8_t *renderer, const void *data, uint32_t register_count) {
     // Identity transforms pass unchanged. Many objects share them, and the lookup would give
     // them the transform of any object that predicted the identity.
-    const auto* transform = static_cast<const Transform*>(data);
-    uint64_t current_hash = hash_matrix(transform->local_to_world);
-    if (current_hash == IDENTITY_HASH) {
-        return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, data, register_count);
+    const auto *Uploaded = static_cast<const game::Transform *>(data);
+    uint64_t current_hash = hashMatrix(Uploaded->local_to_world);
+    if (current_hash == identity_hash) {
+        return Orig.upload(renderer, game::vertex_stage, game::transform_slot, data,
+                           register_count);
     }
 
-    // Store this transform for the next frame, and look up the one that it replaces. Without a
-    // stored entry, no object in the previous frame predicted this transform. A transform equal
-    // to its prediction also passes unchanged. TODO: confirm why.
-    uint64_t predicted_hash = hash_matrix(transform->previous_local_to_world);
-    store_transform(current_transforms, predicted_hash, transform->local_to_world);
-    int previous_index = find_bucket(*previous_transforms, current_hash);
-    bool has_previous = previous_transforms->keys[previous_index] == current_hash;
+    // Store the transform for the next frame and look up the one it replaces; a transform that no
+    // object predicted passes unchanged, and so does an exact prediction (TODO: confirm why).
+    uint64_t predicted_hash = hashMatrix(Uploaded->previous_local_to_world);
+    storeTransform(CurrentTransforms, predicted_hash, Uploaded->local_to_world);
+    int previous_index = findBucket(*PreviousTransforms, current_hash);
+    bool has_previous = PreviousTransforms->keys[previous_index] == current_hash;
     if (current_hash == predicted_hash || !has_previous) {
-        return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, data, register_count);
+        return Orig.upload(renderer, game::vertex_stage, game::transform_slot, data,
+                           register_count);
     }
 
     // The copy is capped at the size of `Upload::data`.
-    uint32_t byte_count = std::min(register_count, MAX_REGISTERS) * REGISTER_BYTES;
-    memcpy(fixed_upload.data, data, byte_count);
-    reinterpret_cast<Transform*>(fixed_upload.data)->previous_local_to_world =
-        previous_transforms->values[previous_index];
-    return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, fixed_upload.data,
-                           register_count);
+    uint32_t byte_count = std::min(register_count, game::max_registers) * game::register_bytes;
+    std::memcpy(FixedUpload.data, data, byte_count);
+    reinterpret_cast<game::Transform *>(FixedUpload.data)->previous_local_to_world =
+        PreviousTransforms->values[previous_index];
+    return Orig.upload(renderer, game::vertex_stage, game::transform_slot, FixedUpload.data,
+                       register_count);
 }
 
 
-// `on_upload` replaces the engine's constant upload. It changes only the vertex constants at
+// `onUpload` replaces the engine's constant upload. It changes only the vertex constants at
 // slots 1 and 2 that the scene context records, and passes every other upload unchanged.
-uint64_t on_upload(uint8_t* renderer, int stage, int slot, const void* data,
-                   uint32_t register_count)
-{
-    bool is_camera_slot = slot == VIEW_PROJECTION_SLOT || slot == TRANSFORM_SLOT;
-    if (stage != VERTEX_STAGE || !is_camera_slot || !is_scene_renderer(renderer)) {
-        return original_upload(renderer, stage, slot, data, register_count);
+uint64_t onUpload(uint8_t *renderer,
+                  int stage,
+                  int slot,
+                  const void *data,
+                  uint32_t register_count) {
+
+    bool is_camera_slot = slot == game::view_projection_slot || slot == game::transform_slot;
+    if (stage != game::vertex_stage || !is_camera_slot || !isSceneRenderer(renderer)) {
+        return Orig.upload(renderer, stage, slot, data, register_count);
     }
 
-    if (slot == VIEW_PROJECTION_SLOT) {
-        return upload_view_projection(renderer, data, register_count);
+    if (slot == game::view_projection_slot) {
+        return uploadViewProjection(renderer, data, register_count);
     }
 
     // Only the g-buffer pass writes motion vectors, and only an upscaled frame uses them.
-    bool is_motion_pass = is_in_gbuffer_pass && is_jitter_active;
-    bool has_transform = register_count * REGISTER_BYTES >= sizeof(Transform);
-    bool is_transform_fixed = is_motion_pass && has_transform &&
-                              is_motion_fix_on.load(std::memory_order_relaxed);
+    bool is_motion_pass = IsInGbufferPass && IsJitterActive;
+    bool has_transform = register_count * game::register_bytes >= sizeof(game::Transform);
+    bool is_transform_fixed =
+        is_motion_pass && has_transform && IsMotionFixOn.load(std::memory_order_relaxed);
     if (!is_transform_fixed) {
-        return original_upload(renderer, stage, slot, data, register_count);
+        return Orig.upload(renderer, stage, slot, data, register_count);
     }
-    return upload_transform(renderer, data, register_count);
+    return uploadTransform(renderer, data, register_count);
 }
 
 
-// `mark_scene_context` stores the `context` pointer as private data on it, and clears the engine
+// `markSceneContext` stores the `context` pointer as private data on it, and clears the engine
 // pointer caches when the scene context changes.
-void mark_scene_context(ID3D11DeviceContext* context)
-{
-    if (context == scene_context.load(std::memory_order_relaxed)) {
+void markSceneContext(ID3D11DeviceContext *context) {
+    if (context == SceneContext.load(std::memory_order_relaxed)) {
         return;
     }
-    context->SetPrivateData(SCENE_CONTEXT_GUID, sizeof context, &context);
-    scene_context.store(context, std::memory_order_relaxed);
-    scene_engine_context.store(nullptr, std::memory_order_relaxed);
-    other_engine_context.store(nullptr, std::memory_order_relaxed);
+    context->SetPrivateData(scene_context_guid, sizeof context, &context);
+    SceneContext.store(context, std::memory_order_relaxed);
+    SceneEngineContext.store(nullptr, std::memory_order_relaxed);
+    OtherEngineContext.store(nullptr, std::memory_order_relaxed);
 }
 
 
-// `swap_transform_tables` turns the transforms of this frame into the previous ones, and empties
+// `swapTransformTables` turns the transforms of this frame into the previous ones, and empties
 // the other table for the new frame.
-void swap_transform_tables()
-{
-    // Clearing the keys is enough: `upload_transform` reads a value only under a matching key.
-    std::swap(current_transforms, previous_transforms);
-    memset(current_transforms->keys, 0, sizeof current_transforms->keys);
-    current_transforms->count = 0;
+void swapTransformTables() {
+    // Clearing the keys is enough: `uploadTransform` reads a value only under a matching key.
+    std::swap(CurrentTransforms, PreviousTransforms);
+    std::memset(CurrentTransforms->keys, 0, sizeof CurrentTransforms->keys);
+    CurrentTransforms->count = 0;
 }
 
 
-}
+}        // --------------------- END namespace ---------------------
 
 
 // `install` hooks the engine's constant upload. It returns `false` when the upload function is
 // missing or cannot be hooked; DLSS then stays off.
-bool install()
-{
-    uint8_t* upload = core::find_pattern(UPLOAD_PATTERN);
+bool install() {
+    uint8_t *upload = core::findPattern(game::upload_signature);
     if (upload == nullptr) {
-        core::write_log("Could not find the constant upload function; DLSS stays off.");
+        core::writeLog("Could not find the constant upload function; DLSS stays off.");
         return false;
     }
-    if (!core::create_hook(upload, on_upload, &original_upload) || !core::enable_hook(upload)) {
-        core::write_log("Could not hook the constant upload function; DLSS stays off.");
+    if (!core::createHook(upload, onUpload, &Orig.upload) || !core::enableHook(upload)) {
+        core::writeLog("Could not hook the constant upload function; DLSS stays off.");
         return false;
     }
-    core::write_log("Camera jitter: hooked the constant upload at 0x%llX.", core::hex(upload));
+    core::writeLog("Camera jitter: hooked the constant upload at 0x%llX.", core::hex(upload));
     return true;
 }
 
 
-// `set_motion_fix_enabled` turns on or off the fix of previous transforms for objects attached to
+// `setMotionFixEnabled` turns on or off the fix of previous transforms for objects attached to
 // bones.
-void set_motion_fix_enabled(bool is_enabled)
-{
-    is_motion_fix_on = is_enabled;
+void setMotionFixEnabled(bool is_enabled) {
+    IsMotionFixOn = is_enabled;
 }
 
 
-// `begin_gbuffer` starts the g-buffer pass of a scene on `context`, and returns the jitter of
+// `beginGbuffer` starts the g-buffer pass of a scene on `context`, and returns the jitter of
 // this frame in pixels. The jitter is zero when the frame is not upscaled.
-Jitter begin_gbuffer(ID3D11DeviceContext* context, bool is_upscaled, Size render_size,
-                     Size output_size)
-{
-    mark_scene_context(context);
-    swap_transform_tables();
-    is_in_gbuffer_pass = true;
-    has_jittered_upload = false;
-    is_jitter_active = is_upscaled;
+dlss::Jitter beginGbuffer(ID3D11DeviceContext *context,
+                          bool is_upscaled,
+                          dlss::Size RenderSize,
+                          dlss::Size OutputSize) {
+
+    markSceneContext(context);
+    swapTransformTables();
+    IsInGbufferPass = true;
+    HasJitteredUpload = false;
+    IsJitterActive = is_upscaled;
     if (!is_upscaled) {
-        jitter = {};
-        return jitter;
+        FrameJitter = {};
+        return FrameJitter;
     }
 
-    // The DLSS programming guide recommends a sequence length of `BASE_JITTER_PHASES` times the
+    // The DLSS programming guide recommends a sequence length of `base_jitter_phases` times the
     // squared ratio of output height to render height, which is at least 1 for an upscaled frame.
-    float ratio = static_cast<float>(output_size.height) / render_size.height;
-    auto phase_count = static_cast<int>(std::lrint(BASE_JITTER_PHASES * ratio * ratio));
+    float ratio = static_cast<float>(OutputSize.height) / RenderSize.height;
+    auto phase_count = static_cast<int>(std::lrint(base_jitter_phases * ratio * ratio));
 
     // The sequence starts at element 1: element 0 is 0 in every base. Subtracting 0.5 centers the
     // jitter on the pixel.
-    uint32_t index = frame_index % phase_count + 1;
-    frame_index++;
-    jitter = {
-        .x = compute_halton(index, HALTON_X_BASE) - 0.5f,
-        .y = compute_halton(index, HALTON_Y_BASE) - 0.5f,
+    uint32_t index = FrameIndex % phase_count + 1;
+    FrameIndex++;
+    FrameJitter = {
+        .x = computeHalton(index, halton_x_base) - 0.5f,
+        .y = computeHalton(index, halton_y_base) - 0.5f,
     };
-    motion_size = render_size;
-    return jitter;
+    MotionSize = RenderSize;
+    return FrameJitter;
 }
 
 
-// `on_first_gbuffer_draw` sends the last view-projection constants again when their jitter is
-// wrong for this frame. The engine can upload them before the g-buffer bind, and then skips the
-// upload of the same data as unchanged.
-void on_first_gbuffer_draw()
-{
-    bool needs_jitter = is_jitter_active && !has_jittered_upload;
-    bool needs_plain = !is_jitter_active && is_upload_jittered;
-    if (latest_view_projection.renderer == nullptr || (!needs_jitter && !needs_plain)) {
+// `onFirstGbufferDraw` uploads the most recent view-projection constants again when their jitter
+// is wrong: the engine skips them as unchanged when it uploaded them before the g-buffer bind.
+void onFirstGbufferDraw() {
+    bool needs_jitter = IsJitterActive && !HasJitteredUpload;
+    bool needs_plain = !IsJitterActive && IsUploadJittered;
+    if (LatestViewProjection.renderer == nullptr || (!needs_jitter && !needs_plain)) {
         return;
     }
-    upload_view_projection(latest_view_projection.renderer, latest_view_projection.data,
-                           latest_view_projection.register_count);
+    uploadViewProjection(LatestViewProjection.renderer, LatestViewProjection.data,
+                         LatestViewProjection.register_count);
 }
 
 
-// `end_gbuffer` ends the g-buffer pass; later transform uploads keep their constants.
-void end_gbuffer()
-{
-    is_in_gbuffer_pass = false;
+// `endGbuffer` ends the g-buffer pass; later transform uploads keep their constants.
+void endGbuffer() {
+    IsInGbufferPass = false;
 }
 
 
-// `end_scene` ends the scene; later view-projection uploads get no jitter.
-void end_scene()
-{
-    is_in_gbuffer_pass = false;
-    is_jitter_active = false;
+// `endScene` ends the scene; later view-projection uploads get no jitter.
+void endScene() {
+    IsInGbufferPass = false;
+    IsJitterActive = false;
 }
 
-}
+}        // --------------------- END namespace camera ---------------------

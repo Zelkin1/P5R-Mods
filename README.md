@@ -28,7 +28,7 @@ and sends its settings to the C++ code.
 
 | Folder | Contents |
 | --- | --- |
-| `mods/<mod id>/src` | The mod's code. It builds into `<mod id>.native.dll`. |
+| `mods/<mod id>/src` | The mod's code. It builds into `<mod id>.native.dll`. `game.h` declares the game addresses and functions that the mod uses, and `game.md` describes each one. |
 | `mods/<mod id>` | `Config.cs` (the settings that Reloaded-II shows), `ModConfig.json` and the README. |
 | `core` | Code that all mods share: hooks, byte-signature search, code patches, the log and the settings reader. |
 | `shim` | The shared C# part. It loads `<mod id>.native.dll` and sends the settings to it as JSON. |
@@ -37,7 +37,7 @@ and sends its settings to the C++ code.
 
 To build the mods, you need these tools:
 
-- [MSYS2](https://www.msys2.org/), installed in `C:\msys64`, with the UCRT64 packages `mingw-w64-ucrt-x86_64-gcc`,
+- [MSYS2](https://www.msys2.org/), installed in `c:\msys64`, with the UCRT64 packages `mingw-w64-ucrt-x86_64-gcc`,
   `mingw-w64-ucrt-x86_64-cmake` and `mingw-w64-ucrt-x86_64-ninja`.
 - The .NET 9 SDK for the C# parts.
 
