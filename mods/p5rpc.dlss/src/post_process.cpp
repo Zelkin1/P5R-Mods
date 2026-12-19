@@ -1,4 +1,5 @@
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "core/log.h"
@@ -70,16 +71,6 @@ ComPtr<ID3D11Texture2D>& scene_color = *new ComPtr<ID3D11Texture2D>();
 ComPtr<ID3D11PixelShader>& copy_shader = *new ComPtr<ID3D11PixelShader>();
 
 
-// `get_texture_size` returns the width and height of a texture with `description`.
-Size get_texture_size(const D3D11_TEXTURE2D_DESC& description)
-{
-    return {
-        .width = description.Width,
-        .height = description.Height,
-    };
-}
-
-
 // `create_views` creates a render target view and a shader resource view of the first mip of
 // `texture`, both in `format`. Returns false when either cannot be created.
 bool create_views(ID3D11Device* device, ID3D11Texture2D* texture, DXGI_FORMAT format,
@@ -103,13 +94,13 @@ bool create_views(ID3D11Device* device, ID3D11Texture2D* texture, DXGI_FORMAT fo
 
 
 // `create_merged` creates the merged scene texture with the format of the game's scene color
-// `color`, at the output `size`, and its views in `format`. Returns false on failure.
-bool create_merged(ID3D11Texture2D* color, DXGI_FORMAT format, Size size)
+// `color`, described by `description`, at the output `size`, and its views in `format`. Returns
+// an empty `Merged` on failure.
+Merged create_merged(ID3D11Texture2D* color, D3D11_TEXTURE2D_DESC description, DXGI_FORMAT format,
+                     Size size)
 {
     ComPtr<ID3D11Device> device;
     color->GetDevice(&device);
-    D3D11_TEXTURE2D_DESC description;
-    color->GetDesc(&description);
     DXGI_FORMAT texture_format = description.Format;
 
     // The upscaler merge pass writes the texture through an unordered access view, and the
@@ -124,18 +115,21 @@ bool create_merged(ID3D11Texture2D* color, DXGI_FORMAT format, Size size)
     description.CPUAccessFlags = 0;
     description.MiscFlags = 0;
 
-    merged = {};
-    if (FAILED(device->CreateTexture2D(&description, nullptr, &merged.texture)) ||
-        !create_views(device.Get(), merged.texture.Get(), format, &merged.rtv, &merged.srv)) {
-        merged = {};
+    Merged created = {
+        .texture = nullptr,
+        .rtv = nullptr,
+        .srv = nullptr,
+        .size = size,
+        .texture_format = texture_format,
+        .view_format = format,
+    };
+    if (FAILED(device->CreateTexture2D(&description, nullptr, &created.texture)) ||
+        !create_views(device.Get(), created.texture.Get(), format, &created.rtv, &created.srv)) {
         core::write_log("Could not create the %ux%u scene texture for DLSS.", size.width,
                         size.height);
-        return false;
+        return {};
     }
-    merged.size = size;
-    merged.texture_format = texture_format;
-    merged.view_format = format;
-    return true;
+    return created;
 }
 
 
@@ -146,22 +140,6 @@ int find_assigned_replacement(ID3D11Resource* resource)
     for (size_t index = 0; index < assignments.size(); index++) {
         if (assignments[index].original == resource) {
             return static_cast<int>(assignments[index].replacement_index);
-        }
-    }
-    return -1;
-}
-
-
-// `find_free_replacement` returns the index of a pooled replacement that is not in use this
-// frame and matches `description` and the view `format`, or -1 when there is none.
-int find_free_replacement(const D3D11_TEXTURE2D_DESC& description, DXGI_FORMAT format)
-{
-    for (size_t index = 0; index < replacements.size(); index++) {
-        const Replacement& replacement = replacements[index];
-        bool is_match = !replacement.is_in_use && replacement.view_format == format &&
-                        memcmp(&replacement.description, &description, sizeof description) == 0;
-        if (is_match) {
-            return static_cast<int>(index);
         }
     }
     return -1;
@@ -199,7 +177,20 @@ int create_replacement(ID3D11Resource* resource, const D3D11_TEXTURE2D_DESC& des
 int assign_replacement(ID3D11Resource* resource, const D3D11_TEXTURE2D_DESC& description,
                        DXGI_FORMAT format)
 {
-    int index = find_free_replacement(description, format);
+    // A pooled replacement that is not in use in the current frame, and that matches `description`
+    // and the view `format`, is reused.
+    int index = -1;
+    for (int i = 0; i < std::ssize(replacements); i++) {
+        bool is_same_description =
+            memcmp(&replacements[i].description, &description, sizeof description) == 0;
+        bool is_match = !replacements[i].is_in_use && replacements[i].view_format == format &&
+                        is_same_description;
+        if (is_match) {
+            index = i;
+            break;
+        }
+    }
+
     if (index < 0) {
         index = create_replacement(resource, description, format);
     }
@@ -215,34 +206,36 @@ int assign_replacement(ID3D11Resource* resource, const D3D11_TEXTURE2D_DESC& des
 }
 
 
-// `find_target_size` computes in `size` the replacement size for a game target with
-// `description`, drawn by a pass with `role`. Returns false when the target keeps its size.
-bool find_target_size(const D3D11_TEXTURE2D_DESC& description, ShaderRole role, Size* size)
+// `find_target_size` returns the replacement size for a game target with `description`, drawn by
+// a pass with `role`. Returns nothing when the target needs no replacement.
+[[nodiscard]] std::optional<Size> find_target_size(const D3D11_TEXTURE2D_DESC& description,
+                                                   ShaderRole role)
 {
     // The bloom chain draws into targets smaller than the scene. Their replacements grow by the
-    // inverse render scale, as in Luma, and targets as wide or as tall as the output keep their
-    // size. The render scale is the same on both axes, and the width ratio stands for it.
+    // inverse render scale, as in Luma, and targets as wide or as tall as the output are not
+    // replaced. The render scale is the same on both axes, and the width ratio stands for it.
     if (role == ShaderRole::BLOOM_SELECT || role == ShaderRole::BLOOM_FILTER) {
         bool is_wide = description.Width >= frame_output_size.width;
         bool is_tall = description.Height >= frame_output_size.height;
         if (is_wide || is_tall) {
-            return false;
+            return std::nullopt;
         }
         float inverse_scale = static_cast<float>(frame_output_size.width) /
                               frame_render_size.width;
-        *size = {
+        Size grown_size = {
             .width = static_cast<uint32_t>(description.Width * inverse_scale),
             .height = static_cast<uint32_t>(description.Height * inverse_scale),
         };
-        return true;
+        return grown_size;
     }
 
     // In the other passes, only targets at the render size grow, to the output size.
-    if (!(get_texture_size(description) == frame_render_size)) {
-        return false;
+    bool is_render_size = description.Width == frame_render_size.width &&
+                          description.Height == frame_render_size.height;
+    if (!is_render_size) {
+        return std::nullopt;
     }
-    *size = frame_output_size;
-    return true;
+    return frame_output_size;
 }
 
 
@@ -257,7 +250,10 @@ ID3D11RenderTargetView* find_target(ID3D11RenderTargetView* target, ShaderRole r
     target->GetResource(&resource);
     int index = find_assigned_replacement(resource.Get());
     if (index >= 0) {
-        *size = get_texture_size(replacements[index].description);
+        *size = {
+            .width = replacements[index].description.Width,
+            .height = replacements[index].description.Height,
+        };
         return replacements[index].rtv.Get();
     }
     if (resource.Get() == scene_color.Get()) {
@@ -272,8 +268,8 @@ ID3D11RenderTargetView* find_target(ID3D11RenderTargetView* target, ShaderRole r
     }
     D3D11_TEXTURE2D_DESC description;
     texture->GetDesc(&description);
-    Size target_size;
-    if (!find_target_size(description, role, &target_size)) {
+    std::optional<Size> target_size = find_target_size(description, role);
+    if (!target_size) {
         return target;
     }
 
@@ -281,13 +277,13 @@ ID3D11RenderTargetView* find_target(ID3D11RenderTargetView* target, ShaderRole r
     // format of the game's view.
     D3D11_RENDER_TARGET_VIEW_DESC view;
     target->GetDesc(&view);
-    description.Width = target_size.width;
-    description.Height = target_size.height;
+    description.Width = target_size->width;
+    description.Height = target_size->height;
     index = assign_replacement(resource.Get(), description, view.Format);
     if (index < 0) {
         return target;
     }
-    *size = target_size;
+    *size = *target_size;
     return replacements[index].rtv.Get();
 }
 
@@ -381,20 +377,23 @@ void replace_sources(ID3D11DeviceContext* context)
 }
 
 
-// `create_copy_shader` compiles and creates the copy shader on the device of `color`. On
-// failure, it sets `has_copy_failed`, and `begin_frame` does not call it again.
-void create_copy_shader(ID3D11Texture2D* color)
+// `create_copy_shader` compiles and creates the copy shader on the device of `color`. It returns
+// null on failure.
+ComPtr<ID3D11PixelShader> create_copy_shader(ID3D11Texture2D* color)
 {
     ComPtr<ID3D11Device> device;
     color->GetDevice(&device);
     ComPtr<ID3DBlob> code = shaders::compile(COPY_SOURCE, "ps_5_0");
-    has_copy_failed = code == nullptr ||
-                      FAILED(device->CreatePixelShader(code->GetBufferPointer(),
-                                                       code->GetBufferSize(), nullptr,
-                                                       &copy_shader));
-    if (has_copy_failed) {
+    ComPtr<ID3D11PixelShader> shader;
+    bool is_created = code != nullptr &&
+                      SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(),
+                                                          code->GetBufferSize(), nullptr,
+                                                          &shader));
+    if (!is_created) {
         core::write_log("Could not create the copy shader; FXAA and SMAA stay on with DLSS.");
+        return nullptr;
     }
+    return shader;
 }
 
 
@@ -429,9 +428,9 @@ void copy_blur_source(ID3D11DeviceContext* context)
     // The blur pass sometimes blends onto its target. Luma found that in the school hallway, the
     // target then holds the scene before color grading, and the blend would shift the colors.
     // The source holds the right content.
-    bool is_copyable =
-        get_texture_size(source_description) == get_texture_size(target_description) &&
-        source_description.Format == target_description.Format;
+    bool is_copyable = source_description.Width == target_description.Width &&
+                       source_description.Height == target_description.Height &&
+                       source_description.Format == target_description.Format;
     if (is_copyable) {
         context->CopySubresourceRegion(target.Get(), 0, 0, 0, 0, source.Get(), 0, nullptr);
     }
@@ -457,12 +456,17 @@ ID3D11Texture2D* begin_frame(ID3D11Texture2D* color, DXGI_FORMAT color_format, S
     if (!is_current || !(render_size == frame_render_size)) {
         replacements.clear();
     }
-    if (!is_current && !create_merged(color, color_format, output_size)) {
-        return nullptr;
+    if (!is_current) {
+        merged = create_merged(color, description, color_format, output_size);
+        if (merged.texture == nullptr) {
+            return nullptr;
+        }
     }
 
+    // After a failed creation, the copy shader is not created again.
     if (copy_shader == nullptr && !has_copy_failed) {
-        create_copy_shader(color);
+        copy_shader = create_copy_shader(color);
+        has_copy_failed = copy_shader == nullptr;
     }
 
     scene_color = color;

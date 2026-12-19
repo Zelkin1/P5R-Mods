@@ -12,7 +12,6 @@ framework by Filippo Tarpini. The [Credits](#credits) section lists all the work
 | Use DLSS | On | DLSS replaces the game's scaling and anti-aliasing. Off: vanilla. |
 | Sharper textures | On | While DLSS runs, textures are sampled with a negative mipmap bias. They then keep the detail of the screen resolution. Off: textures keep the detail of the render resolution. |
 | Fix motion of attached objects | On | DLSS gets the correct motion for objects attached to a character, such as weapons. Off: DLSS gets the game's wrong motion for them. |
-| Sharpening | 20% | Strength of the sharpening filter on the DLSS image, from 0% (no sharpening) to 100%. The interface is not sharpened. |
 
 All settings apply at once, while the game runs.
 
@@ -79,26 +78,10 @@ For objects attached to a bone, the game fills the previous transform with the t
 motion vectors are then wrong. As in Luma, the mod keeps the transform of each object from the previous frame. Before
 the upload, it writes that transform into the previous transform.
 
-### Sharpening
-
-NVIDIA removed the sharpening that was built into DLSS. The mod therefore has its own filter. It runs in the compute
-shader that writes the DLSS output, before the bloom and the interface, and it adds no render pass. The filter is
-RCAS (Robust Contrast-Adaptive Sharpening) from AMD FidelityFX FSR 1, without its noise removal:
-
-- RCAS compares each pixel with its four direct neighbors. From the darkest and the brightest neighbor, it computes
-  the strongest sharpening that keeps the result between 0 and 1. Flat areas stay as they are.
-- RCAS expects colors from 0 to 1, but the scene colors can be brighter. The filter therefore maps each color `c`
-  with `c / (1 + max(c))` first, where `max(c)` is its largest channel, and maps the sharpened color back.
-- The slider sets the sharpening strength. At 100%, the filter has the full RCAS strength. At 50%, it has the
-  strength of FSR's "1 stop" setting.
-
-If DLSS fails on a frame, that frame is not sharpened.
-
 ## Notes
 
 - Tested only offline. A test runs the mod's hooks on simulated frames, with the game's own shaders and the NVIDIA
-  DLSS library on an RTX 4070 GPU. DLSS ran at DLAA (1280x720) and at 50% (640x360 to 1280x720). With 50%
-  sharpening, a plain-colored scene kept its color.
+  DLSS library on an RTX 4070 GPU. DLSS ran at DLAA (1280x720) and at 50% (640x360 to 1280x720).
 - Addresses, signatures and data layouts: [reverse-engineering.md](reverse-engineering.md).
 
 ## Credits
@@ -109,11 +92,10 @@ The mod folder holds the license of each part in a `LICENSE-*.txt` file.
 | --- | --- | --- | --- |
 | [Luma](https://github.com/Filoppi/Luma-Framework), Persona 5 Royal module | Idarion (module), Filippo Tarpini (Luma) and the Luma contributors. Copyright (c) 2024+ Filippo Tarpini. | The method: the shader hashes, the frame cut, the jitter, the motion-vector decoding, the texture bias, the motion fix and the post-processing at the screen size. | Custom MIT, `LICENSE-Luma.txt` |
 | [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | NVIDIA Corporation | `nvngx_dlss.dll`, and the SDK headers at build time. This software contains source code provided by NVIDIA Corporation. | NVIDIA RTX SDKs license, `LICENSE-NVIDIA-DLSS.txt` |
-| [AMD FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Copyright (c) 2021 Advanced Micro Devices, Inc. | The RCAS sharpening filter. | MIT, `LICENSE-FidelityFX.txt` |
 | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4 | Copyright (C) 2009-2017 Tsuda Kageyu. Hacker Disassembler Engine: Copyright (c) 2008-2009 Vyacheslav Patkov. | The function hooks. | BSD 2-Clause, `LICENSE-MinHook.txt` |
 
-NVIDIA, NVIDIA RTX and DLSS are trademarks of NVIDIA Corporation. AMD and FidelityFX are trademarks of Advanced
-Micro Devices, Inc. This mod is not made or endorsed by NVIDIA, AMD or the Luma authors.
+NVIDIA, NVIDIA RTX and DLSS are trademarks of NVIDIA Corporation. This mod is not made or endorsed by NVIDIA or the
+Luma authors.
 
 ## Rebuilding
 
@@ -132,7 +114,7 @@ Without these files, CMake skips this mod. The code is in `src`:
 | `camera_jitter.cpp` | The constant-upload hook: camera jitter and the motion fix for attached objects. |
 | `texture_bias.cpp` | The sampler-setup hook for the mipmap bias. |
 | `post_process.cpp` | Post-processing at the screen size. |
-| `upscaler.cpp` | The DLSS evaluation and its compute shaders, with the sharpening filter. |
+| `upscaler.cpp` | The DLSS evaluation and its compute shaders. |
 | `ngx_api.cpp` | Loads NVIDIA's NGX library from the driver, and gives the SDK helpers their functions. |
 | `shaders.cpp` | Compiles the HLSL shaders at start-up. |
 

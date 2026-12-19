@@ -1,6 +1,5 @@
 #include <windows.h>
 
-#include <cstring>
 #include <string>
 
 #include "core/log.h"
@@ -42,15 +41,12 @@ const RegistryValue CORE_FOLDER_VALUES[] = {
 // use the declaration order in `nvsdk_ngx_params.h` and reach the wrong method. The mod therefore
 // calls each slot by number. A set and get round-trip against the driver verified these numbers.
 enum ParameterSlot {
-    SET_VOID_POINTER = 0,
     SET_D3D11_RESOURCE = 2,
     SET_INT = 3,
     SET_UINT = 4,
     SET_DOUBLE = 5,
     SET_FLOAT = 6,
     SET_ULL = 7,
-    GET_VOID_POINTER = 8,
-    GET_D3D11_RESOURCE = 10,
     GET_INT = 11,
     GET_UINT = 12,
     GET_DOUBLE = 13,
@@ -134,24 +130,6 @@ void NVSDK_CONV write_ngx_log(const char* message, NVSDK_NGX_Logging_Level, NVSD
 }
 
 
-// `read_core_folder` reads the NGX core folder from the first registry value in
-// `CORE_FOLDER_VALUES` that exists, and returns false when none does.
-bool read_core_folder(std::wstring* folder)
-{
-    for (const RegistryValue& value : CORE_FOLDER_VALUES) {
-        wchar_t path[MAX_PATH] = {};
-        DWORD path_byte_count = sizeof path;
-        LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, value.key, value.name, RRF_RT_REG_SZ,
-                                      nullptr, path, &path_byte_count);
-        if (status == ERROR_SUCCESS) {
-            *folder = path;
-            return true;
-        }
-    }
-    return false;
-}
-
-
 // `resolve` stores the address of the export `name` in `function`, and describes a missing
 // export in `error`.
 template <typename Function>
@@ -169,12 +147,26 @@ bool resolve(HMODULE library, const char* name, Function* function, std::string*
 }
 
 
-// `load_core` loads the NVIDIA driver's NGX core library, `_nvngx.dll`, and fills `core_library`
+// `load_core` loads the NVIDIA driver's NGX core library, `_nvngx.dll`, and fills `functions`
 // with its exports. The SDK's static library would do this, but it builds only with MSVC.
-bool load_core(std::string* error)
+bool load_core(CoreFunctions& functions, std::string* error)
 {
+    // The NGX core folder comes from the first registry value in `CORE_FOLDER_VALUES` that
+    // exists.
     std::wstring folder;
-    if (!read_core_folder(&folder)) {
+    bool is_found = false;
+    for (const RegistryValue& value : CORE_FOLDER_VALUES) {
+        wchar_t path[MAX_PATH] = {};
+        DWORD path_byte_count = sizeof path;
+        LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, value.key, value.name, RRF_RT_REG_SZ,
+                                      nullptr, path, &path_byte_count);
+        if (status == ERROR_SUCCESS) {
+            folder = path;
+            is_found = true;
+            break;
+        }
+    }
+    if (!is_found) {
         *error = "the NVIDIA driver has no NGX core folder in the registry";
         return false;
     }
@@ -186,14 +178,14 @@ bool load_core(std::string* error)
         return false;
     }
 
-    CoreFunctions& functions = core_library;
-    return resolve(library, "NVSDK_NGX_D3D11_Init_ProjectID", &functions.init, error) &&
-           resolve(library, "NVSDK_NGX_D3D11_GetCapabilityParameters",
-                   &functions.get_capability_parameters, error) &&
-           resolve(library, "NVSDK_NGX_D3D11_CreateFeature", &functions.create_feature, error) &&
-           resolve(library, "NVSDK_NGX_D3D11_EvaluateFeature", &functions.evaluate_feature,
-                   error) &&
-           resolve(library, "NVSDK_NGX_D3D11_ReleaseFeature", &functions.release_feature, error);
+    bool is_resolved =
+        resolve(library, "NVSDK_NGX_D3D11_Init_ProjectID", &functions.init, error) &&
+        resolve(library, "NVSDK_NGX_D3D11_GetCapabilityParameters",
+                &functions.get_capability_parameters, error) &&
+        resolve(library, "NVSDK_NGX_D3D11_CreateFeature", &functions.create_feature, error) &&
+        resolve(library, "NVSDK_NGX_D3D11_EvaluateFeature", &functions.evaluate_feature, error) &&
+        resolve(library, "NVSDK_NGX_D3D11_ReleaseFeature", &functions.release_feature, error);
+    return is_resolved;
 }
 
 
@@ -203,6 +195,30 @@ std::string format_result(NVSDK_NGX_Result result)
     char text[16];
     snprintf(text, sizeof text, "0x%08X", static_cast<unsigned>(result));
     return text;
+}
+
+
+// `is_dlss_available` checks the capability `parameters` for DLSS support. When DLSS is not
+// available, it describes the cause and the NGX init result in `reason`.
+bool is_dlss_available(NVSDK_NGX_Parameter* parameters, std::string* reason)
+{
+    int is_available = 0;
+    NVSDK_NGX_Parameter_GetI(parameters, NVSDK_NGX_Parameter_SuperSampling_Available,
+                             &is_available);
+    if (is_available != 0) {
+        return true;
+    }
+
+    int needs_driver = 0;
+    int init_result = 0;
+    NVSDK_NGX_Parameter_GetI(parameters, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
+                             &needs_driver);
+    NVSDK_NGX_Parameter_GetI(parameters, NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult,
+                             &init_result);
+    *reason = needs_driver != 0 ? "DLSS needs a newer NVIDIA driver"
+                                : "DLSS is not available on this GPU";
+    *reason += " (init result " + format_result(static_cast<NVSDK_NGX_Result>(init_result)) + ")";
+    return false;
 }
 
 }
@@ -253,13 +269,6 @@ void NVSDK_NGX_Parameter_SetD3d11Resource(NVSDK_NGX_Parameter* parameters, const
 }
 
 
-void NVSDK_NGX_Parameter_SetVoidPointer(NVSDK_NGX_Parameter* parameters, const char* name,
-                                        void* value)
-{
-    set_parameter(parameters, SET_VOID_POINTER, name, value);
-}
-
-
 NVSDK_NGX_Result NVSDK_NGX_Parameter_GetI(NVSDK_NGX_Parameter* parameters, const char* name,
                                           int* value)
 {
@@ -295,20 +304,6 @@ NVSDK_NGX_Result NVSDK_NGX_Parameter_GetULL(NVSDK_NGX_Parameter* parameters, con
 }
 
 
-NVSDK_NGX_Result NVSDK_NGX_Parameter_GetD3d11Resource(NVSDK_NGX_Parameter* parameters,
-                                                      const char* name, ID3D11Resource** value)
-{
-    return get_parameter(parameters, GET_D3D11_RESOURCE, name, value);
-}
-
-
-NVSDK_NGX_Result NVSDK_NGX_Parameter_GetVoidPointer(NVSDK_NGX_Parameter* parameters,
-                                                    const char* name, void** value)
-{
-    return get_parameter(parameters, GET_VOID_POINTER, name, value);
-}
-
-
 // `NVSDK_NGX_D3D11_CreateFeature` creates an NGX feature, such as DLSS, through the core library.
 NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext* context,
                                                NVSDK_NGX_Feature feature,
@@ -335,12 +330,12 @@ NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature_C(ID3D11DeviceContext* context,
 
 namespace ngx {
 
-// `start` loads the NGX core library, starts NGX on `device`, and reads the capability
-// parameters. NGX looks for the DLSS library in `feature_folder` and uses it as its data folder.
-// With the DLSS override of the NVIDIA app on, the driver loads its own DLSS library instead.
+// `start` loads the NGX core library, starts NGX on `device`, and checks the capability
+// parameters for DLSS. NGX looks for the DLSS library in `feature_folder` and uses it as its data
+// folder. With the DLSS override of the NVIDIA app on, the driver loads its own DLSS library.
 bool start(ID3D11Device* device, const std::wstring& feature_folder, std::string* error)
 {
-    if (!load_core(error)) {
+    if (!load_core(core_library, error)) {
         return false;
     }
 
@@ -372,38 +367,17 @@ bool start(ID3D11Device* device, const std::wstring& feature_folder, std::string
         *error = "NGX has no capability parameters (" + format_result(result) + ")";
         return false;
     }
-    return true;
+
+    bool is_available = is_dlss_available(capability_parameters, error);
+    return is_available;
 }
 
 
-// `get_capability_parameters` returns the capability parameters, or null before `start` succeeds.
+// `get_capability_parameters` returns the capability parameters, or null until `start` has read
+// them.
 NVSDK_NGX_Parameter* get_capability_parameters()
 {
     return capability_parameters;
-}
-
-
-// `is_dlss_available` checks the capability parameters for DLSS support. When DLSS is not
-// available, it describes the cause and the NGX init result in `reason`.
-bool is_dlss_available(std::string* reason)
-{
-    int is_available = 0;
-    NVSDK_NGX_Parameter_GetI(capability_parameters, NVSDK_NGX_Parameter_SuperSampling_Available,
-                             &is_available);
-    if (is_available != 0) {
-        return true;
-    }
-
-    int needs_driver = 0;
-    int init_result = 0;
-    NVSDK_NGX_Parameter_GetI(capability_parameters,
-                             NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
-    NVSDK_NGX_Parameter_GetI(capability_parameters,
-                             NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &init_result);
-    *reason = needs_driver != 0 ? "DLSS needs a newer NVIDIA driver"
-                                : "DLSS is not available on this GPU";
-    *reason += " (init result " + format_result(static_cast<NVSDK_NGX_Result>(init_result)) + ")";
-    return false;
 }
 
 

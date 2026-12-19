@@ -1,26 +1,21 @@
 #pragma once
 
-#include <string>
-
 // The three fixes of the mod. Each has an `install` function that finds and patches the game code
 // once at start-up, an `apply` function that switches the fix on or off at any time, and a
-// `log_progress` function that the progress log thread calls to log new counts. With
-// `should_log`, `apply` logs the new state when the fix is installed. Failures are logged, and
-// the game then keeps its vanilla behavior for that fix.
+// `log_progress` function that the progress log thread calls to log new counts. `apply` logs the
+// new state when the fix is installed. Failures are logged, and the game then keeps its vanilla
+// behavior for that fix.
 
 // Constant-buffer uploads (uploads.cpp): uploads only the filled part of the game's constant
 // buffers, and sends small uploads to small companion buffers.
 namespace uploads {
 
-// `check_driver` tests on a separate Direct3D 11 device that the driver handles partial
-// constant-buffer updates, and stores the result in `message` for the log. Install the patches
-// only when it returns true.
-bool check_driver(std::string* message);
-
-void install();
+// `install` tests on a separate Direct3D 11 device that the driver handles partial
+// constant-buffer updates, and patches the game code only then. It returns the test result.
+[[nodiscard]] bool install();
 
 // `is_trim_on` switches the trimmed uploads, and `is_small_on` the small companion buffers.
-void apply(bool is_trim_on, bool is_small_on, bool should_log);
+void apply(bool is_trim_on, bool is_small_on);
 
 void log_progress();
 
@@ -31,7 +26,7 @@ void log_progress();
 namespace loading {
 
 void install();
-void apply(bool is_on, bool should_log);
+void apply(bool is_on);
 void log_progress();
 
 }
@@ -41,7 +36,7 @@ void log_progress();
 namespace map_travel {
 
 void install();
-void apply(bool is_on, bool should_log);
+void apply(bool is_on);
 void log_progress();
 
 }

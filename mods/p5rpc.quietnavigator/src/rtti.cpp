@@ -28,29 +28,14 @@ struct Section {
 };
 
 
-// `find_nt_headers` returns the PE headers of the image loaded at `base`. The DOS header at the
-// start of the image holds their offset in `e_lfanew`.
-IMAGE_NT_HEADERS64* find_nt_headers(uint8_t* base)
+// `find_data_sections` lists the readable, non-executable sections of the image loaded at `base`,
+// where MSVC stores the RTTI records and vtables.
+std::vector<Section> find_data_sections(uint8_t* base)
 {
+    // The DOS header at the start of the image holds the offset of the PE headers in
+    // `e_lfanew`.
     auto* dos_header = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    return reinterpret_cast<IMAGE_NT_HEADERS64*>(&base[dos_header->e_lfanew]);
-}
-
-
-// `to_rva` converts an address in the game image to its RVA, the offset from the image base.
-// MSVC RTTI records on x64 refer to each other by RVA.
-int32_t to_rva(const uint8_t* address)
-{
-    return static_cast<int32_t>(address - core::game_image().base);
-}
-
-
-// `find_data_sections` lists the readable, non-executable sections of the game image, where
-// MSVC stores the RTTI records and vtables.
-std::vector<Section> find_data_sections()
-{
-    uint8_t* base = core::game_image().base;
-    IMAGE_NT_HEADERS64* nt_headers = find_nt_headers(base);
+    auto* nt_headers = reinterpret_cast<IMAGE_NT_HEADERS64*>(&base[dos_header->e_lfanew]);
     IMAGE_SECTION_HEADER* headers = IMAGE_FIRST_SECTION(nt_headers);
 
     std::vector<Section> sections;
@@ -85,16 +70,24 @@ uint8_t* find_in_sections(const std::vector<Section>& sections, const void* byte
     return nullptr;
 }
 
+
+// `to_rva` returns the RVA of `address`: its offset from `base`, the start of the game image.
+int32_t to_rva(const uint8_t* address, const uint8_t* base)
+{
+    int32_t rva = static_cast<int32_t>(address - base);
+    return rva;
+}
+
 }
 
 
-// `find_vtable` follows the RTTI records in the data sections; the protected game code cannot
+// `rtti::find_vtable` follows the RTTI records in the data sections; the protected game code cannot
 // be searched. The name leads to its TypeDescriptor, then to the CompleteObjectLocator that
 // holds the TypeDescriptor RVA, and then to the vtable stored right after a locator pointer.
-uint8_t* find_vtable(const char* type_name)
+uint8_t* rtti::find_vtable(const char* type_name)
 {
-    std::vector<Section> sections = find_data_sections();
     uint8_t* base = core::game_image().base;
+    std::vector<Section> sections = find_data_sections(base);
 
     // Find the name with its terminating zero; a longer name with the same start would
     // otherwise match.
@@ -102,7 +95,10 @@ uint8_t* find_vtable(const char* type_name)
     if (name == nullptr) {
         return nullptr;
     }
-    int32_t type_descriptor_rva = to_rva(name) - TYPE_DESCRIPTOR_NAME_OFFSET;
+
+    // MSVC RTTI records on x64 refer to each other by RVA, the offset from the image base.
+    int32_t name_rva = to_rva(name, base);
+    int32_t type_descriptor_rva = name_rva - TYPE_DESCRIPTOR_NAME_OFFSET;
 
     // Both offsets are zero in the pattern; only the locator for the primary vtable of the
     // complete object matches. The self RVA check rejects a chance match of the 16 bytes.
@@ -113,15 +109,15 @@ uint8_t* find_vtable(const char* type_name)
     if (locator == nullptr) {
         return nullptr;
     }
-    if (core::read_i32(&locator[LOCATOR_SELF_OFFSET]) != to_rva(locator)) {
+    int32_t locator_rva = to_rva(locator, base);
+    if (core::read_i32(&locator[LOCATOR_SELF_OFFSET]) != locator_rva) {
         return nullptr;
     }
 
-    // The slot before the vtable holds the locator's absolute address, based on the header's
-    // ImageBase. P5R.exe has no base relocations and always loads at 0x140000000; if the
-    // loader relocated a module, it would also update ImageBase in the loaded header.
-    IMAGE_NT_HEADERS64* nt_headers = find_nt_headers(base);
-    uint64_t locator_pointer = nt_headers->OptionalHeader.ImageBase + to_rva(locator);
+    // The slot before the vtable holds the locator's absolute address. P5R.exe has no base
+    // relocations and always loads at its ImageBase (0x140000000), so that the stored address is
+    // the address of the locator in memory.
+    uint64_t locator_pointer = reinterpret_cast<uint64_t>(locator);
     uint8_t* reference = find_in_sections(sections, &locator_pointer, sizeof locator_pointer);
     if (reference == nullptr) {
         return nullptr;

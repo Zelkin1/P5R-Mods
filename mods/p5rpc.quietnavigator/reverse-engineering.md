@@ -22,7 +22,7 @@ The slot numbers are the same in the three classes. Message indexes are the same
 | 5, 6 | Party member down | |
 | 10 | Party status: ailments, and the boost that a Baton Pass gives | Boost: 749-754 |
 | 12 | Enemies defeated | |
-| 13 | Enemies knocked down | |
+| 13 | Enemies knocked down | 345-380 (see below) |
 | 15 | Miss | |
 | 16 | Weakness hit | |
 | 17 | Critical hit on an enemy | |
@@ -60,6 +60,29 @@ the hints that RB gives.
 Each slot queues its line for the current navigator (speaker -1). A slot queues nothing when the first active
 line in the list is already one of its own lines.
 
+### Knockdown lines and Morgana's boast
+
+In the English Morgana file, messages 345-380 are knockdown lines in groups of nine: 345-353 for four enemies,
+354-362 for three, 363-371 for two, and 372-380 for one. Each group has one line for each party member, in the
+order Joker, Skull, Mona, Panther, Fox, Queen, Noir and Crow, and then a general line. The groups were found from
+the line texts. TODO: confirm in the code that slot 13 is the only slot that queues them.
+
+| Message index | Line | Morgana's English text |
+| --- | --- | --- |
+| 372 | `btl_support_03_373` | "Whoooaaa! Looking cool, Joker!" |
+| 373 | `btl_support_03_374` | "You did it, Skull!" |
+| 374 | `btl_support_03_375` | "Ha! It's almost scary how good I am!" |
+| 375 | `btl_support_03_376` | "Let's see that again, Panther!" |
+| 380 | `btl_support_03_381` | "Nice! The enemy's down!" |
+
+- Message 374 is the line for Morgana himself. Futaba and Akechi use the same index for their line about Mona:
+  "One enemy on the floor! Bona fide Monafied!". For this reason, the switch for Morgana's boast also checks that
+  the speaker is Morgana.
+- In every language, the line starts with the same voice function code: `F7 61 09 01 02 01 00 00 78 02 01 01 01 01`.
+  Its fourth argument (`78 02`) is 375, the number in the line name. This argument goes up by one from line to
+  line, so it selects the voice cue. Morgana's battle voices are in the `spt01` bank. TODO: confirm cue 375 in
+  that bank.
+
 ## Message files
 
 - Lines are named `btl_support_NN_LLL`. `NN` is the character ID of the navigator (03 Morgana, 08 Futaba,
@@ -70,3 +93,5 @@ line in the list is already one of its own lines.
   speaker (2 bytes), one 4-byte offset for each line, and the text size (4 bytes). The text follows.
 - In the text, bytes below 0x80 are ASCII. A byte from 0xF0 starts a function code. The code is 2 bytes long
   and is followed by (low 4 bits of its first byte × 2 − 2) argument bytes. Other bytes start a 2-byte character.
+- Each argument of a function code has 2 bytes, low byte first, and each byte holds its value + 1. For example,
+  `78 02` is 0x77 + 0x01 × 256 = 375.

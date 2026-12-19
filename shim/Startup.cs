@@ -46,7 +46,7 @@ public unsafe class Startup : IMod
         _applySettings = (delegate* unmanaged<byte*, void>)NativeLibrary.GetExport(library, "mod_apply_settings");
         _setSuspended = (delegate* unmanaged<byte, void>)NativeLibrary.GetExport(library, "mod_set_suspended");
 
-        // WHY: other mods search the game code with Reloaded's start-up scanner, which runs once
+        // Other mods search the game code with Reloaded's start-up scanner, which runs once
         // every mod has started; the C++ part searches at the same point and sees the same code.
         _modLoader.OnModLoaderInitialized += StartNative;
     }

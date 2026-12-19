@@ -3,39 +3,32 @@
 #include "core/mod_main.h"
 #include "screen_filters.h"
 
-// STALE: the mod is now named Remove Screen Effects.
-// Entry points of the Remove Screen Filters mod: they pass the switches to the blur and filter
+// Entry points of the Remove Screen Effects mod: they pass the switches to the blur and filter
 // hooks in `blur.cpp` and `filters.cpp`, and log their values.
 
 namespace {
 
-// STALE: the high security pulse switch is removed.
-// Switches that remove the slow bluish filter and the high security pulse.
+// The switch that removes the low security effect, and the suspend state.
 bool is_low_security_effect_removed = false;
 bool is_suspended = false;
 
-
-// `describe` gives the log word for a switch value.
-const char* describe(bool is_removed)
-{
-    return is_removed ? "removed" : "vanilla";
 }
 
 
-// STALE: only the low security switch is left; the alert pulse patch is removed.
-// `apply_flags` passes the filter switches to the filter hooks, and clears them while the mod is
-// suspended. The alert pulse patch retargets a game call instead of using a MinHook hook, and
-// `core::set_hooks_enabled` cannot switch it off; only the cleared flag restores the pulse.
-void apply_flags()
+// `mod::start` applies the first settings, and installs the blur and filter hooks. Each hook that
+// cannot be installed leaves its effect vanilla, and the log says why.
+void mod::start(const core::Settings& settings)
 {
-    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
+    mod::apply_settings(settings);
+
+    blur::install();
+    filters::install_low_security_effect();
 }
 
 
-// STALE: the mod now reads four switches.
-// `apply` reads the five switches, passes them to the blur and filter hooks, and logs them. The
-// hooks use the new values from their next call, even while the game runs.
-void apply(const core::Settings& settings)
+// `mod::apply_settings` passes the four switches saved in the Reloaded-II configuration window to
+// the blur and filter hooks, even while the game runs, and logs them.
+void mod::apply_settings(const core::Settings& settings)
 {
     bool is_sprint_removed = settings.get_bool("RemoveSprintBlur");
     bool is_turn_removed = settings.get_bool("RemoveTurnBlur");
@@ -43,41 +36,22 @@ void apply(const core::Settings& settings)
     is_low_security_effect_removed = settings.get_bool("RemoveLowSecurityEffect");
 
     blur::set_removed(is_sprint_removed, is_turn_removed, is_leap_removed);
-    apply_flags();
+    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
     core::write_log("Sprint blur: %s. Camera-turn blur: %s. Target-point leap blur: %s. Low "
-                    "security effect: %s.", describe(is_sprint_removed),
-                    describe(is_turn_removed), describe(is_leap_removed),
-                    describe(is_low_security_effect_removed));
-}
-
-}
-
-
-// STALE: the mod no longer writes its own log file.
-// `mod::start` opens the log file, applies the first settings, and installs the blur and filter
-// hooks. Each hook that cannot be installed leaves its effect vanilla, and the log says why.
-void mod::start(const core::Settings& settings)
-{
-    apply(settings);
-
-    blur::install();
-    filters::install_low_security_effect();
-}
-
-
-// `mod::apply_settings` applies the settings saved in the Reloaded-II configuration window, even
-// while the game runs.
-void mod::apply_settings(const core::Settings& settings)
-{
-    apply(settings);
+                    "security effect: %s.", is_sprint_removed ? "removed" : "vanilla",
+                    is_turn_removed ? "removed" : "vanilla",
+                    is_leap_removed ? "removed" : "vanilla",
+                    is_low_security_effect_removed ? "removed" : "vanilla");
 }
 
 
 // `mod::set_suspended` restores the vanilla effects while the mod loader suspends the mod: it
-// clears the filter flags and switches the hooks off.
+// clears the low security switch of the filter hooks and switches the hooks off.
 void mod::set_suspended(bool is_suspended_now)
 {
+    // The noise blur hook replaces a class table entry, which `core::set_hooks_enabled` cannot
+    // switch off; only the cleared switch restores that blur.
     is_suspended = is_suspended_now;
-    apply_flags();
+    filters::set_low_security_effect_removed(is_low_security_effect_removed && !is_suspended);
     core::set_hooks_enabled(!is_suspended_now);
 }

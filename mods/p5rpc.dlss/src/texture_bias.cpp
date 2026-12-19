@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -92,13 +91,13 @@ bool is_anisotropic(const uint8_t* state, const uint8_t* description)
 
 // `find_effective_bias` returns the bias that the engine would apply for `requested_bias`: a bias
 // global for the second and third sentinels, and the default bias for any other value.
-float find_effective_bias(const uint8_t* state, float requested_bias)
+float find_effective_bias(const EngineValues& values, const uint8_t* state, float requested_bias)
 {
-    if (requested_bias == *engine.second_sentinel) {
-        return *engine.second_bias;
+    if (requested_bias == *values.second_sentinel) {
+        return *values.second_bias;
     }
-    if (requested_bias == *engine.third_sentinel) {
-        return *engine.third_bias;
+    if (requested_bias == *values.third_sentinel) {
+        return *values.third_bias;
     }
     return core::read_at<float>(state, DEFAULT_BIAS_OFFSET);
 }
@@ -115,7 +114,7 @@ uint64_t on_set_sampler(uint8_t* state, uint32_t slot, const uint8_t* descriptio
     }
     float requested_bias = core::read_at<float>(description, REQUESTED_BIAS_OFFSET);
     bool needs_dlss_bias = requested_bias != *engine.auto_sentinel &&
-                           find_effective_bias(state, requested_bias) == 0.0f &&
+                           find_effective_bias(engine, state, requested_bias) == 0.0f &&
                            is_anisotropic(state, description);
     if (!needs_dlss_bias) {
         return original_set_sampler(state, slot, description);
@@ -149,14 +148,14 @@ const float* find_global(uint8_t* function, int offset, int length)
 }
 
 
-// `install` finds and hooks the engine's sampler setup. Failure is logged and leaves the
-// textures at their usual sharpness, while DLSS still works.
-bool install()
+// `install` finds and hooks the engine's sampler setup. On failure, which is logged, the texture
+// bias is skipped, and DLSS still runs.
+void install()
 {
     uint8_t* function = core::find_pattern(SAMPLER_PATTERN);
     if (function == nullptr) {
         core::write_log("Could not find the sampler setup; textures keep their sharpness.");
-        return false;
+        return;
     }
     engine = {
         .auto_sentinel = find_global(function, AUTO_SENTINEL_OFFSET, COMPARE_LENGTH),
@@ -169,12 +168,11 @@ bool install()
     if (!core::create_hook(function, on_set_sampler, &original_set_sampler) ||
         !core::enable_hook(function)) {
         core::write_log("Could not hook the sampler setup; textures keep their sharpness.");
-        return false;
+        return;
     }
     core::write_log("Texture bias: hooked the sampler setup at 0x%llX (sentinels %.0f, %.0f, "
                     "%.0f).", core::hex(function), *engine.auto_sentinel,
                     *engine.second_sentinel, *engine.third_sentinel);
-    return true;
 }
 
 
@@ -199,10 +197,8 @@ void update(bool is_upscaled, Size render_size, Size output_size)
         return;
     }
 
-    // The larger height keeps the render scale at most 1. A render height above the output
-    // height would otherwise raise the bias above -1.
     float render_height = static_cast<float>(render_size.height);
-    float output_height = static_cast<float>(std::max(render_size.height, output_size.height));
+    float output_height = static_cast<float>(output_size.height);
     active_bias = std::log2(render_height / output_height) - DLSS_EXTRA_BIAS;
     is_active = true;
 }

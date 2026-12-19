@@ -1,7 +1,9 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -67,6 +69,13 @@ struct Matrix {
     float m[4][4];
 };
 
+constexpr Matrix IDENTITY = {{
+    {1, 0, 0, 0},
+    {0, 1, 0, 0},
+    {0, 0, 1, 0},
+    {0, 0, 0, 1},
+}};
+
 // The vertex constants at slot 2 (`GFD_VSCONST_VIEWPROJ` in Luma), 208 bytes.
 struct ViewProjection {
     Matrix view_projection;
@@ -117,7 +126,6 @@ bool is_upload_jittered = false;     // the last slot 2 upload was jittered
 Jitter jitter = {};                  // in pixels
 Size motion_size = {};               // render size of the motion vectors
 uint32_t frame_index = 0;            // counts the upscaled frames, for the jitter sequence
-uint64_t identity_hash = 0;          // hash of the identity matrix, set by `install`
 
 // `latest_view_projection` keeps the last slot 2 constants for `on_first_gbuffer_draw`. The other
 // two hold the changed constants that the hook passes to the engine.
@@ -213,10 +221,9 @@ Matrix invert(const Matrix& matrix)
 }
 
 
-// `add_jitter` adds the jitter of this frame to the projection in `constants`, as Luma does. The
-// previous view-projection gets the same offset; the motion vectors then hold no jitter, and
-// the upscaler does not flag them to DLSS as jittered.
-void add_jitter(ViewProjection* constants)
+// `add_jitter` adds the jitter `offset` of the current frame, in pixels of `render_size`, to the
+// projection of both view-projections in `constants`, so that the motion vectors hold no jitter.
+void add_jitter(ViewProjection* constants, Jitter offset, Size render_size)
 {
     // Split `view_projection = view * projection`, and recover the previous view from the
     // previous view-projection.
@@ -228,8 +235,8 @@ void add_jitter(ViewProjection* constants)
     // Row 2 multiplies the view depth. After the divide by `w`, its offsets shift every point by
     // the same distance. NDC spans 2 across the render size, and one pixel is `2 / width`.
     // The signs follow Luma.
-    projection.m[2][0] -= 2.0f * jitter.x / motion_size.width;
-    projection.m[2][1] += 2.0f * jitter.y / motion_size.height;
+    projection.m[2][0] -= 2.0f * offset.x / render_size.width;
+    projection.m[2][1] += 2.0f * offset.y / render_size.height;
     constants->view_projection = transpose(multiply(view, projection));
     constants->previous_view_projection = transpose(multiply(previous_view, projection));
 }
@@ -252,10 +259,9 @@ float compute_halton(uint32_t index, uint32_t base)
 
 // `hash_matrix` hashes the 64 bytes of `matrix` as 8 words. It never returns 0: the transform
 // tables use 0 for empty slots.
-uint64_t hash_matrix(const Matrix& matrix)
+constexpr uint64_t hash_matrix(const Matrix& matrix)
 {
-    uint64_t words[8];
-    memcpy(words, &matrix, sizeof words);
+    auto words = std::bit_cast<std::array<uint64_t, 8>>(matrix);
     uint64_t hash = HASH_SEED;
     for (uint64_t word : words) {
         hash = (hash ^ word) * HASH_MULTIPLIER;
@@ -263,6 +269,10 @@ uint64_t hash_matrix(const Matrix& matrix)
     }
     return hash != 0 ? hash : 1;
 }
+
+
+// Hash of the identity matrix; `upload_transform` passes identity transforms unchanged.
+constexpr uint64_t IDENTITY_HASH = hash_matrix(IDENTITY);
 
 
 // `find_bucket` returns the bucket index of `key` in `table`, or the empty bucket where it would
@@ -290,15 +300,6 @@ void store_transform(TransformTable* table, uint64_t key, const Matrix& value)
         table->count++;
     }
     table->values[index] = value;
-}
-
-
-// `find_transform` returns the matrix stored under `key` in `table`, or `nullptr` when there is
-// none.
-const Matrix* find_transform(const TransformTable& table, uint64_t key)
-{
-    int index = find_bucket(table, key);
-    return table.keys[index] == key ? &table.values[index] : nullptr;
 }
 
 
@@ -340,22 +341,13 @@ bool is_scene_renderer(uint8_t* renderer)
 }
 
 
-// `count_data_bytes` returns the byte count of `register_count` registers, capped at the size of
-// `Upload::data`.
-uint32_t count_data_bytes(uint32_t register_count)
-{
-    return std::min(register_count, MAX_REGISTERS) * REGISTER_BYTES;
-}
-
-
-// `upload_view_projection` uploads the view-projection constants at slot 2, with the jitter
-// added while `is_jitter_active` is set. It keeps a copy of the last constants for
-// `on_first_gbuffer_draw`.
+// `upload_view_projection` uploads the view-projection constants at slot 2, jittered while
+// `is_jitter_active` is set, and stores a copy of them for `on_first_gbuffer_draw`.
 uint64_t upload_view_projection(uint8_t* renderer, const void* data, uint32_t register_count)
 {
     // `on_first_gbuffer_draw` passes the stored copy itself, and a copy onto itself would be an
-    // overlapping `memcpy`.
-    uint32_t byte_count = count_data_bytes(register_count);
+    // overlapping `memcpy`. The copy is capped at the size of `Upload::data`.
+    uint32_t byte_count = std::min(register_count, MAX_REGISTERS) * REGISTER_BYTES;
     if (data != latest_view_projection.data) {
         latest_view_projection.renderer = renderer;
         latest_view_projection.register_count = register_count;
@@ -371,7 +363,7 @@ uint64_t upload_view_projection(uint8_t* renderer, const void* data, uint32_t re
     }
 
     memcpy(jittered_upload.data, data, byte_count);
-    add_jitter(reinterpret_cast<ViewProjection*>(jittered_upload.data));
+    add_jitter(reinterpret_cast<ViewProjection*>(jittered_upload.data), jitter, motion_size);
     has_jittered_upload = true;
     return original_upload(renderer, VERTEX_STAGE, VIEW_PROJECTION_SLOT, jittered_upload.data,
                            register_count);
@@ -380,14 +372,14 @@ uint64_t upload_view_projection(uint8_t* renderer, const void* data, uint32_t re
 
 // `upload_transform` fixes the previous transform of objects attached to bones, as Luma does.
 // Their real previous transform was current in the previous frame, and that frame stored it
-// under the hash of the transform it predicted for this frame.
+// under the hash of the transform it predicted for the current frame.
 uint64_t upload_transform(uint8_t* renderer, const void* data, uint32_t register_count)
 {
     // Identity transforms pass unchanged. Many objects share them, and the lookup would give
     // them the transform of any object that predicted the identity.
     const auto* transform = static_cast<const Transform*>(data);
     uint64_t current_hash = hash_matrix(transform->local_to_world);
-    if (current_hash == identity_hash) {
+    if (current_hash == IDENTITY_HASH) {
         return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, data, register_count);
     }
 
@@ -396,13 +388,17 @@ uint64_t upload_transform(uint8_t* renderer, const void* data, uint32_t register
     // to its prediction also passes unchanged. TODO: confirm why.
     uint64_t predicted_hash = hash_matrix(transform->previous_local_to_world);
     store_transform(current_transforms, predicted_hash, transform->local_to_world);
-    const Matrix* previous = find_transform(*previous_transforms, current_hash);
-    if (current_hash == predicted_hash || previous == nullptr) {
+    int previous_index = find_bucket(*previous_transforms, current_hash);
+    bool has_previous = previous_transforms->keys[previous_index] == current_hash;
+    if (current_hash == predicted_hash || !has_previous) {
         return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, data, register_count);
     }
 
-    memcpy(fixed_upload.data, data, count_data_bytes(register_count));
-    reinterpret_cast<Transform*>(fixed_upload.data)->previous_local_to_world = *previous;
+    // The copy is capped at the size of `Upload::data`.
+    uint32_t byte_count = std::min(register_count, MAX_REGISTERS) * REGISTER_BYTES;
+    memcpy(fixed_upload.data, data, byte_count);
+    reinterpret_cast<Transform*>(fixed_upload.data)->previous_local_to_world =
+        previous_transforms->values[previous_index];
     return original_upload(renderer, VERTEX_STAGE, TRANSFORM_SLOT, fixed_upload.data,
                            register_count);
 }
@@ -452,20 +448,12 @@ void mark_scene_context(ID3D11DeviceContext* context)
 // the other table for the new frame.
 void swap_transform_tables()
 {
-    // Clearing the keys is enough: `find_transform` reads a value only under a matching key.
+    // Clearing the keys is enough: `upload_transform` reads a value only under a matching key.
     std::swap(current_transforms, previous_transforms);
     memset(current_transforms->keys, 0, sizeof current_transforms->keys);
     current_transforms->count = 0;
 }
 
-
-// `count_jitter_phases` returns the length of the jitter sequence, as the DLSS programming guide
-// recommends: `BASE_JITTER_PHASES` times the squared ratio of output height to render height.
-int count_jitter_phases(Size render_size, Size output_size)
-{
-    float ratio = static_cast<float>(output_size.height) / render_size.height;
-    return std::max(1, static_cast<int>(std::lrint(BASE_JITTER_PHASES * ratio * ratio)));
-}
 
 }
 
@@ -474,13 +462,6 @@ int count_jitter_phases(Size render_size, Size output_size)
 // missing or cannot be hooked; DLSS then stays off.
 bool install()
 {
-    // `upload_transform` passes identity transforms unchanged, and compares their hash.
-    Matrix identity = {};
-    for (int index = 0; index < 4; index++) {
-        identity.m[index][index] = 1;
-    }
-    identity_hash = hash_matrix(identity);
-
     uint8_t* upload = core::find_pattern(UPLOAD_PATTERN);
     if (upload == nullptr) {
         core::write_log("Could not find the constant upload function; DLSS stays off.");
@@ -518,9 +499,14 @@ Jitter begin_gbuffer(ID3D11DeviceContext* context, bool is_upscaled, Size render
         return jitter;
     }
 
+    // The DLSS programming guide recommends a sequence length of `BASE_JITTER_PHASES` times the
+    // squared ratio of output height to render height, which is at least 1 for an upscaled frame.
+    float ratio = static_cast<float>(output_size.height) / render_size.height;
+    auto phase_count = static_cast<int>(std::lrint(BASE_JITTER_PHASES * ratio * ratio));
+
     // The sequence starts at element 1: element 0 is 0 in every base. Subtracting 0.5 centers the
     // jitter on the pixel.
-    uint32_t index = frame_index % count_jitter_phases(render_size, output_size) + 1;
+    uint32_t index = frame_index % phase_count + 1;
     frame_index++;
     jitter = {
         .x = compute_halton(index, HALTON_X_BASE) - 0.5f,

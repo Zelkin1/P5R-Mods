@@ -68,8 +68,6 @@ const char* const WAIT_SIG =
     "E8 ?? ?? ?? ?? 8B 44 24 38 83 F8 01 74";
 const int SLEEP_CALL_OFFSET = 0x12;             // `call Sleep` (CRI's sleep wrapper, ecx = 1)
 
-const uint8_t CALL_OPCODE = 0xE8;
-
 const double YIELD_POLL_MS = 0.1;               // poll interval while a wait yields
 const double YIELD_FOR_MS = 1.0;                // yielding time before a wait sleeps on the timer
 const double NEW_WAIT_GAP_MS = 0.2;             // a longer gap between two polls starts a new wait
@@ -146,34 +144,27 @@ LONGLONG read_counter()
 }
 
 
-// `convert_to_ticks` converts milliseconds to performance counter ticks.
-LONGLONG convert_to_ticks(double milliseconds)
-{
-    return static_cast<LONGLONG>(milliseconds * counter_frequency.QuadPart / 1000);
-}
-
-
-// `wait_on_timer` sleeps 0.5 ms on the calling thread's high-resolution timer, or `Sleep(1)` where
-// Windows has no such timer.
-void wait_on_timer()
+// `wait_on_timer` sleeps 0.5 ms on `timer`, the calling thread's high-resolution timer, or
+// `Sleep(1)` where Windows has no such timer.
+void wait_on_timer(HANDLE& timer)
 {
     // Create the thread's timer at its first timer sleep.
-    if (poll_timer == nullptr) {
+    if (timer == nullptr) {
         HANDLE created = CreateWaitableTimerExW(nullptr, nullptr, HIGH_RESOLUTION_TIMER,
                                                 TIMER_ALL_ACCESS);
-        poll_timer = created != nullptr ? created : NO_TIMER;
+        timer = created != nullptr ? created : NO_TIMER;
     }
 
     // A negative due time is relative to now.
     LARGE_INTEGER due;
     due.QuadPart = -TIMER_SLEEP_100NS;
-    bool is_timer_set = poll_timer != NO_TIMER &&
-                        SetWaitableTimer(poll_timer, &due, 0, nullptr, nullptr, FALSE);
+    bool is_timer_set =
+        timer != NO_TIMER && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
     if (!is_timer_set) {
         Sleep(1);
         return;
     }
-    WaitForSingleObject(poll_timer, INFINITE);
+    WaitForSingleObject(timer, INFINITE);
 }
 
 
@@ -189,19 +180,22 @@ void poll_sleep(DWORD milliseconds)
 
     // Find the start of the current wait.
     LONGLONG now = read_counter();
-    if (now - last_poll_end > convert_to_ticks(NEW_WAIT_GAP_MS)) {
+    LONGLONG frequency = counter_frequency.QuadPart;
+    auto new_wait_gap = static_cast<LONGLONG>(NEW_WAIT_GAP_MS * frequency / 1000);
+    if (now - last_poll_end > new_wait_gap) {
         wait_start = now;
     }
 
     // Measured in game, the 0.1 ms polls cut the file lookups of one area change from 40-47 ms to
     // 4-10 ms. The timer sleeps keep a longer wait from holding a core busy.
-    if (now - wait_start < convert_to_ticks(YIELD_FOR_MS)) {
-        LONGLONG end = now + convert_to_ticks(YIELD_POLL_MS);
+    auto yield_time = static_cast<LONGLONG>(YIELD_FOR_MS * frequency / 1000);
+    if (now - wait_start < yield_time) {
+        LONGLONG end = now + static_cast<LONGLONG>(YIELD_POLL_MS * frequency / 1000);
         while (read_counter() < end) {
             SwitchToThread();
         }
     } else {
-        wait_on_timer();
+        wait_on_timer(poll_timer);
     }
 
     // The end time of this poll tells the next poll whether it continues the same wait.
@@ -211,8 +205,9 @@ void poll_sleep(DWORD milliseconds)
 
 
 // `install_sound_banks` points the `criAtomExAcb_Release` call in the game's sound-slot release at
-// `release_sound_bank_entry`, after checking that the call still targets CRI's release.
-void install_sound_banks()
+// `release_sound_bank_entry`, after checking that the call still targets CRI's release. It
+// returns whether it redirected the call.
+bool install_sound_banks()
 {
     // Find the slot release and `criAtomExAcb_ReleaseAsync`.
     uint8_t* slot_release = core::find_pattern(SLOT_RELEASE_SIG);
@@ -221,7 +216,7 @@ void install_sound_banks()
     if (slot_release == nullptr || async_function == nullptr) {
         core::write_log("Could not find the game's sound-bank release (unsupported game version, "
                         "or another mod changed it); area changes still wait for sound banks.");
-        return;
+        return false;
     }
 
     // Leave the call alone when another mod retargeted it. Without a match for `RELEASE_SIG`, any
@@ -230,10 +225,10 @@ void install_sound_banks()
     uint8_t* release_function = core::find_pattern(RELEASE_SIG);
     uint8_t* target = core::call_target(call);
     bool is_cri_release = release_function == nullptr || target == release_function;
-    if (call[0] != CALL_OPCODE || !is_cri_release) {
+    if (!is_cri_release) {
         core::write_log("The game's sound-bank release call at 0x%llX does not point at CRI's "
                         "release (another mod?); left alone.", core::hex(call));
-        return;
+        return false;
     }
 
     // Store both CRI releases for `release_sound_bank`, then redirect the call.
@@ -243,19 +238,19 @@ void install_sound_banks()
     if (jump == nullptr) {
         core::write_log("No memory near the game code for the sound-bank routine; area changes "
                         "still wait for sound banks.");
-        return;
+        return false;
     }
 
-    is_any_installed = true;
     core::write_log("Area changes release sound banks without waiting (call at 0x%llX, routine at "
                     "0x%llX, criAtomExAcb_ReleaseAsync at 0x%llX).", core::hex(call),
                     core::hex(jump), core::hex(reinterpret_cast<void*>(release_async)));
+    return true;
 }
 
 
-// `install_file_waits` points the server call in `criFs_ExecuteMain` at `execute_file_main`. It
-// first checks that the code after `criFs_ExecuteMain` is the server step that CRI FS registers.
-void install_file_waits()
+// `install_file_waits` points the server call in `criFs_ExecuteMain` at `execute_file_main`, and
+// returns whether it did. The code after `criFs_ExecuteMain` must be the CRI FS server step.
+bool install_file_waits()
 {
     // Find `criFs_ExecuteMain` and the server-step registration.
     uint8_t* function = core::find_pattern(EXECUTE_MAIN_SIG);
@@ -263,19 +258,23 @@ void install_file_waits()
     if (function == nullptr || registration == nullptr) {
         core::write_log("Could not find CRI's file-system ExecuteMain (unsupported game version, "
                         "or another mod changed it); file waits stay as they are.");
-        return;
+        return false;
     }
 
-    // Check both calls and the server step.
+    // Find both calls and the server step.
     uint8_t* call = &function[SERVER_CALL_OFFSET];
     uint8_t* step = &function[SERVER_STEP_OFFSET];
     uint8_t* threaded_call = &step[THREADED_CALL_OFFSET];
     uint8_t* registered_step = core::rip_target(&registration[REGISTER_LEA_OFFSET], LEA_LENGTH);
-    bool are_both_calls = call[0] == CALL_OPCODE && threaded_call[0] == CALL_OPCODE;
-    if (!are_both_calls || registered_step != step) {
+
+    // The pattern holds the `call` opcode at `SERVER_CALL_OFFSET`; only the call in the step,
+    // past the end of the pattern, needs a test.
+    const uint8_t CALL_OPCODE = 0xE8;
+
+    if (threaded_call[0] != CALL_OPCODE || registered_step != step) {
         core::write_log("CRI's file-system ExecuteMain at 0x%llX does not look as expected; file "
                         "waits stay as they are.", core::hex(function));
-        return;
+        return false;
     }
 
     // Store the CRI functions for `execute_file_main`, then redirect the server call.
@@ -286,30 +285,29 @@ void install_file_waits()
     if (jump == nullptr) {
         core::write_log("No memory near the game code for the file-wait routine; file waits stay "
                         "as they are.");
-        return;
+        return false;
     }
 
-    is_any_installed = true;
     core::write_log("File waits run CRI's file-system step right away (criFs_ExecuteMain at "
                     "0x%llX, routine at 0x%llX, file-system step at 0x%llX).",
                     core::hex(function), core::hex(jump), core::hex(step));
+    return true;
 }
 
 
-// `install_short_polls` points the `Sleep` call in CRI FS's request wait at `poll_sleep`.
-void install_short_polls()
+// `install_short_polls` points the `Sleep` call in CRI FS's request wait at `poll_sleep`, and
+// returns whether it did.
+bool install_short_polls()
 {
     // Find the `Sleep` call.
     uint8_t* request_wait = core::find_pattern(WAIT_SIG);
-    uint8_t* call = nullptr;
-    if (request_wait != nullptr) {
-        call = &request_wait[SLEEP_CALL_OFFSET];
-    }
-    if (call == nullptr || call[0] != CALL_OPCODE) {
+    if (request_wait == nullptr) {
         core::write_log("Could not find CRI FS's request wait (unsupported game version, or "
                         "another mod changed it); its polls stay at 1 ms.");
-        return;
+        return false;
     }
+
+    uint8_t* call = &request_wait[SLEEP_CALL_OFFSET];
 
     // Read the counter frequency before the redirected call can reach `poll_sleep`.
     QueryPerformanceFrequency(&counter_frequency);
@@ -317,12 +315,12 @@ void install_short_polls()
     if (jump == nullptr) {
         core::write_log("No memory near the game code for the poll routine; CRI FS's request wait "
                         "keeps its 1 ms polls.");
-        return;
+        return false;
     }
 
-    is_any_installed = true;
     core::write_log("CRI FS's request wait polls every 0.1 ms (Sleep call at 0x%llX, routine at "
                     "0x%llX).", core::hex(call), core::hex(jump));
+    return true;
 }
 
 }
@@ -332,18 +330,19 @@ void install_short_polls()
 // does not match, its install function logs the reason and leaves that code unchanged.
 void install()
 {
-    install_sound_banks();
-    install_file_waits();
-    install_short_polls();
+    bool is_release_installed = install_sound_banks();
+    bool is_wait_installed = install_file_waits();
+    bool is_poll_installed = install_short_polls();
+    is_any_installed = is_release_installed || is_wait_installed || is_poll_installed;
 }
 
 
-// `apply` turns the loading fixes on or off. With `should_log`, it logs the new state when at
-// least one fix is in place.
-void apply(bool is_on, bool should_log)
+// `apply` turns the loading fixes on or off, and logs the new state when at least one fix is in
+// place.
+void apply(bool is_on)
 {
     is_enabled = is_on;
-    if (!should_log || !is_any_installed) {
+    if (!is_any_installed) {
         return;
     }
 

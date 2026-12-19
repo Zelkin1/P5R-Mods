@@ -85,9 +85,6 @@ if(EXISTS ${DLSS_SDK_DIR}/include/nvsdk_ngx.h)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_SOURCE_DIR}/mods/p5rpc.dlss/LICENSE-Luma.txt
                 ${DIST_DIR}/p5rpc.dlss/LICENSE-Luma.txt
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_SOURCE_DIR}/mods/p5rpc.dlss/LICENSE-FidelityFX.txt
-                ${DIST_DIR}/p5rpc.dlss/LICENSE-FidelityFX.txt
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLSS_SDK_DIR}/LICENSE.txt
                 ${DIST_DIR}/p5rpc.dlss/LICENSE-NVIDIA-DLSS.txt
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

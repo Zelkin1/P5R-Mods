@@ -9,8 +9,8 @@
 
 namespace {
 
-// WHY: the signature skips the first bytes of the function; another mod that hooked the
-// function first replaces them with a jump, as in game with the mods of the user.
+// The signature starts `SETUP_SIGNATURE_OFFSET` bytes into the battle setup, because another mod
+// that hooks the function first replaces its first bytes with a jump.
 const char* SETUP_BATTLE_SIGNATURE =
     "48 89 70 08 48 8B D9 4C 89 60 10 48 8B FA 4C 89 68 18 45 32 E4 4C 89 70 E0 4C 89 78 D8 "
     "8B 42 04 89 81 78 02 00 00";
@@ -27,48 +27,42 @@ SetupBattleFn* original_setup_battle = nullptr;
 std::atomic<bool> is_advantage_removed = false;
 
 
-uint16_t read_u16(const uint8_t* base, int offset)
+// `write_start_type` stores `start_type` in the battle `request`; the field is not aligned.
+void write_start_type(uint8_t* request, uint16_t start_type)
 {
-    return core::read_at<uint16_t>(base, offset);
+    std::memcpy(&request[START_TYPE_OFFSET], &start_type, sizeof start_type);
 }
 
 
-uint32_t read_u32(const uint8_t* base, int offset)
-{
-    return core::read_at<uint32_t>(base, offset);
-}
-
-
-void write_u16(uint8_t* base, int offset, uint16_t value)
-{
-    memcpy(&base[offset], &value, sizeof value);
-}
-
-
+// `on_setup_battle` replaces the game's battle setup. While `is_advantage_removed` is true, it
+// sets up a player ambush (start type 2 in `request`) as a normal battle.
 uintptr_t on_setup_battle(uint8_t* battle, uint8_t* request)
 {
-    if (request == nullptr)
-        return original_setup_battle(battle, request);
-
-    uint16_t start_type = read_u16(request, START_TYPE_OFFSET);
-    uint32_t encounter = read_u32(request, ENCOUNTER_OFFSET);
+    uint16_t start_type = core::read_at<uint16_t>(request, START_TYPE_OFFSET);
+    uint32_t encounter = core::read_at<uint32_t>(request, ENCOUNTER_OFFSET);
     bool is_converted = start_type == PLAYER_ADVANTAGE_START && is_advantage_removed;
     if (is_converted)
-        write_u16(request, START_TYPE_OFFSET, NORMAL_START);
+        write_start_type(request, NORMAL_START);
 
-    // WHY: the start type is restored after the setup; the field task that made the request
+    // The start type is restored after the setup; the field task that made the request
     // could otherwise read the changed value after the battle.
     uintptr_t result = original_setup_battle(battle, request);
     if (is_converted) {
-        write_u16(request, START_TYPE_OFFSET, start_type);
+        write_start_type(request, start_type);
         core::write_log("Encounter %u: your ambush starts as a normal battle.", encounter);
     }
     return result;
 }
 
+}
 
-bool install_hooks()
+
+// `mod::start` applies the first settings and hooks the battle setup. When the setup or its read
+// of the start type is not found, ambushes stay vanilla.
+void mod::start(const core::Settings& settings)
 {
+    mod::apply_settings(settings);
+
     uint8_t* match = core::find_pattern(SETUP_BATTLE_SIGNATURE);
     uint8_t* setup_battle = match != nullptr ? match - SETUP_SIGNATURE_OFFSET : nullptr;
     bool is_type_read_found =
@@ -78,36 +72,22 @@ bool install_hooks()
     if (!is_type_read_found) {
         core::write_log("Could not find the game's battle setup (unsupported game version, or "
                         "another mod has changed it); ambushes stay vanilla.");
-        return false;
+        return;
     }
 
     if (!core::create_hook(setup_battle, on_setup_battle, &original_setup_battle))
-        return false;
+        return;
     core::set_hooks_enabled(true);
     core::write_log("Hooked the battle setup at 0x%llX.", core::hex(setup_battle));
-    return true;
 }
 
 
-void apply(const core::Settings& settings)
+// `mod::apply_settings` reads the "RemoveAmbushAdvantage" switch at start and after each change
+// in the Reloaded-II configuration window.
+void mod::apply_settings(const core::Settings& settings)
 {
     is_advantage_removed = settings.get_bool("RemoveAmbushAdvantage");
     core::write_log("Ambush advantage: %s.", is_advantage_removed ? "removed" : "vanilla");
-}
-
-}
-
-
-void mod::start(const core::Settings& settings)
-{
-    apply(settings);
-    install_hooks();
-}
-
-
-void mod::apply_settings(const core::Settings& settings)
-{
-    apply(settings);
 }
 
 

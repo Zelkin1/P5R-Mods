@@ -6,13 +6,13 @@ Persona 5 Royal. Made by Claude by reverse engineering the P5R executable, wild 
 | Mod | Version | What it does |
 | --- | --- | --- |
 | [Confidant Ability & Showtime Toggles](mods/p5rpc.confidanttoggles) | 2.0.0 | An on/off switch for every confidant ability and Showtime, plus Futaba's All-Out Attack takeover. |
-| [Quiet Navigator (Battle)](mods/p5rpc.quietnavigator) | 2.1.0 | Silences all or individual navigators for different battle line categories. |
+| [Quiet Navigator (Battle)](mods/p5rpc.quietnavigator) | 2.2.0 | Silences all or individual navigators for different battle line categories. |
 | [Remove Screen Effects](mods/p5rpc.removescreeneffects) | 1.3.0 | Removes the ugly motion blur while sprinting, recentering the camera, and using the grappling hook. Can also remove the slow blue pulse of a low Palace security level. |
 | [Quiet Turn-Start Recovery](mods/p5rpc.quietregen) | 2.0.0 | Silences the sound played when HP/SP is restored at the start of a turn by abilities (Regenerate, Invigorate...) or accessories. |
 | [P5R Performance Fix](mods/p5rpc.performancefix) | 0.8.0 | Raises the frame rate in crowded places such as Shibuya central station. Improves frame pacing during loading transitions and smooths fast-travel animations. |
 | [Set Palace Security Level](mods/p5rpc.setpalacesecurity) | 2.0.0 | Keeps the Palace security level at a fixed value (0-100%). Being spotted, ambushes, battles and safe rooms no longer change it. Probably a bit buggy. |
 | [No Ambush Advantage](mods/p5rpc.noambushadvantage) | 1.0.3 | When you ambush a Shadow, the battle starts as a normal battle instead of with the advantage. Enemy ambushes stay as they are. |
-| [P5R DLSS](mods/p5rpc.dlss) | 0.2.0 | Adds NVIDIA DLSS and DLAA, set by the in-game Rendering Scale, and an optional sharpening filter. Needs no ReShade. Based on Idarion's Persona 5 Royal module of Luma.|
+| [P5R DLSS](mods/p5rpc.dlss) | 0.3.0 | Adds NVIDIA DLSS and DLAA, set by the in-game Rendering Scale. Needs no ReShade. Based on Idarion's Persona 5 Royal module of Luma.|
 
 ## Install
 

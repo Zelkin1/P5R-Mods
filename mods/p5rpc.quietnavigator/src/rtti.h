@@ -2,7 +2,10 @@
 
 #include <cstdint>
 
-// `find_vtable` finds the vtable of an MSVC class in the game image from its RTTI records.
-// `type_name` is the decorated RTTI name, such as `.?AVName@support@btl@@`. The result is the
-// address of the first vtable slot in the primary vtable, or nullptr when a record is missing.
+namespace rtti {
+
+// `rtti::find_vtable` returns the first slot of the primary vtable of the game class whose
+// decorated RTTI name is `type_name` (`.?AVName@support@btl@@`), or nullptr when none is found.
 uint8_t* find_vtable(const char* type_name);
+
+}

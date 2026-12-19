@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <string>
 
 #include "core/image.h"
 #include "core/log.h"
@@ -131,8 +130,8 @@ const uint64_t SLOT_LIMIT = 14;
 const int CLASS_COUNT = 5;
 const uint32_t SMALLEST_BYTES = 256;
 
-// `buffer_map` is an open-addressing hash table. `hash_index` uses Fibonacci hashing: the top
-// 9 bits (64 - 55) of the product index the 512 entries.
+// `buffer_map` is an open-addressing hash table. `find_or_add_entry` uses Fibonacci hashing: the
+// top 9 bits (64 - 55) of the product index the 512 entries.
 const int MAP_ENTRY_COUNT = 512;
 const uint64_t HASH_MULTIPLIER = 0x9E3779B97F4A7C15;
 const int HASH_SHIFT = 55;
@@ -155,10 +154,9 @@ struct alignas(64) BufferEntry {
 // `CreateBuffer` again.
 ID3D11Buffer* const FAILED_BUFFER = reinterpret_cast<ID3D11Buffer*>(1);
 
-// Entries are added under `map_mutex` and never removed, and lookups read them without the
-// lock. Companions are never released.
+// Entries are claimed and read without a lock and never removed; companions are never released.
 BufferEntry buffer_map[MAP_ENTRY_COUNT];
-std::mutex map_mutex;
+std::mutex create_mutex;                    // held while a companion is created
 std::atomic<bool> is_trim_enabled = true;
 std::atomic<bool> is_small_enabled = true;
 
@@ -170,14 +168,19 @@ std::atomic<int> failed_count = 0;
 std::atomic<int> registered_count = 0;
 int logged_created_count = -1;              // -1: nothing logged yet
 
-// Jump stubs near the game code. A patched 5-byte call reaches only 2 GB, and the routines in
-// the mod's DLL could be farther away.
-uint8_t* trimmed_jump = nullptr;
-uint8_t* small_single_jump = nullptr;
-uint8_t* small_loop_jump = nullptr;
-bool has_small_routine = false;
-int trimmed_site_count = 0;
-int small_site_count = 0;
+// The jump stubs near the game code, and the counts of patched upload sites.
+struct Patches {
+    // A patched 5-byte call reaches only 2 GB, and the mod's routines could be farther away.
+    uint8_t* trimmed_jump;                  // to `upload_trimmed_entry`
+    uint8_t* small_single_jump;             // to `upload_small_single_entry`
+    uint8_t* small_loop_jump;               // to `upload_small_loop_entry`
+    bool has_small_routine;                 // both small-buffer stubs were placed
+    // Counts for the log of `apply`.
+    int trimmed_site_count;                 // patched single-slot uploaders, which all trim
+    int small_site_count;                   // patched sites that use small buffers
+};
+
+Patches installed_patches = {};
 
 
 // `read_filled_size` returns how many bytes of the shadow copy the engine filled for this
@@ -194,54 +197,25 @@ uint32_t read_filled_size(const void* source, uint64_t slot)
 }
 
 
-// `hash_index` returns the first `buffer_map` entry to probe for a game buffer.
-int hash_index(const ID3D11Resource* buffer)
-{
-    uint64_t product = reinterpret_cast<uint64_t>(buffer) * HASH_MULTIPLIER;
-    return static_cast<int>(product >> HASH_SHIFT);
-}
-
-
-// `register_entry` adds a game buffer to `buffer_map` and returns its entry, or null when the
-// table is full. It runs under the lock and probes again, because another thread could have
-// added the same buffer since the lock-free lookup.
-BufferEntry* register_entry(ID3D11Resource* buffer)
-{
-    std::lock_guard lock(map_mutex);
-    int start = hash_index(buffer);
-    for (int probe = 0; probe < MAP_ENTRY_COUNT; probe++) {
-        BufferEntry& entry = buffer_map[(start + probe) & (MAP_ENTRY_COUNT - 1)];
-        ID3D11Resource* key = entry.key;
-        if (key == buffer) {
-            return &entry;
-        }
-        if (key != nullptr) {
-            continue;
-        }
-
-        // Claim the first free entry.
-        entry.key = buffer;
-        registered_count++;
-        return &entry;
-    }
-    return nullptr;
-}
-
-
 // `find_or_add_entry` returns the `buffer_map` entry for a game buffer, and adds one on first use.
-// The lookup takes no lock: entries are never removed, and the first free entry on the probe
-// path shows that the buffer is not in the table yet.
+// It takes no lock: entries are never removed, and the first free entry on the probe path shows
+// that the buffer is not in the table yet.
 BufferEntry* find_or_add_entry(ID3D11Resource* buffer)
 {
-    int start = hash_index(buffer);
+    uint64_t product = reinterpret_cast<uint64_t>(buffer) * HASH_MULTIPLIER;
+    auto start = static_cast<int>(product >> HASH_SHIFT);
     for (int probe = 0; probe < MAP_ENTRY_COUNT; probe++) {
-        BufferEntry& entry = buffer_map[(start + probe) & (MAP_ENTRY_COUNT - 1)];
-        ID3D11Resource* key = entry.key;
-        if (key == buffer) {
-            return &entry;
+        int index = (start + probe) % MAP_ENTRY_COUNT;
+        ID3D11Resource* key = buffer_map[index].key;
+
+        // When another thread claimed the entry first, the compare-and-swap fails and stores
+        // that thread's buffer in `key`.
+        if (key == nullptr && buffer_map[index].key.compare_exchange_strong(key, buffer)) {
+            registered_count++;
+            return &buffer_map[index];
         }
-        if (key == nullptr) {
-            return register_entry(buffer);
+        if (key == buffer) {
+            return &buffer_map[index];
         }
     }
     return nullptr;
@@ -269,7 +243,7 @@ ID3D11Buffer* create_small_buffer(ID3D11DeviceContext* context, BufferEntry* ent
                                   int size_class)
 {
     // Another thread could have created the companion while this one waited for the lock.
-    std::lock_guard lock(map_mutex);
+    std::lock_guard lock(create_mutex);
     ID3D11Buffer* existing = entry->buffers[size_class];
     if (existing != nullptr) {
         return existing;
@@ -279,20 +253,18 @@ ID3D11Buffer* create_small_buffer(ID3D11DeviceContext* context, BufferEntry* ent
     ID3D11Device* device = nullptr;
     ID3D11Buffer* buffer = nullptr;
     context->GetDevice(&device);
-    if (device != nullptr) {
-        D3D11_BUFFER_DESC description = {
-            .ByteWidth = SMALLEST_BYTES << size_class,
-            .Usage = D3D11_USAGE_DEFAULT,
-            .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
-            .CPUAccessFlags = 0,
-            .MiscFlags = 0,
-            .StructureByteStride = 0,
-        };
-        if (FAILED(device->CreateBuffer(&description, nullptr, &buffer))) {
-            buffer = nullptr;
-        }
-        device->Release();
+    D3D11_BUFFER_DESC description = {
+        .ByteWidth = SMALLEST_BYTES << size_class,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        .CPUAccessFlags = 0,
+        .MiscFlags = 0,
+        .StructureByteStride = 0,
+    };
+    if (FAILED(device->CreateBuffer(&description, nullptr, &buffer))) {
+        buffer = nullptr;
     }
+    device->Release();
 
     // Count the result for the progress log.
     if (buffer != nullptr) {
@@ -348,55 +320,29 @@ struct TestDevice {
 };
 
 
-// `release_test_device` releases every object of the test device that was created.
-void release_test_device(TestDevice* test)
-{
-    IUnknown* objects[] = {test->staging, test->buffer, test->deferred, test->immediate,
-                           test->device};
-    for (IUnknown* object : objects) {
-        if (object != nullptr) {
-            object->Release();
-        }
-    }
-}
-
-
-// `format_result` appends an `HRESULT` code in hex to a driver check message.
-std::string format_result(const char* text, HRESULT result)
-{
-    char message[160];
-    snprintf(message, sizeof message, "%s (0x%08lX)", text, static_cast<unsigned long>(result));
-    return message;
-}
-
-
 // `is_own_context1` checks that a context object also is its own `ID3D11DeviceContext1`.
 // `upload_trimmed` casts the game's context pointer to that interface directly. Calling
 // `QueryInterface` on each upload would cost time, and the cast is only valid in this case.
-bool is_own_context1(ID3D11DeviceContext* context, const char* name, std::string* message)
+[[nodiscard]] bool is_own_context1(ID3D11DeviceContext* context, const char* name)
 {
-    char text[128];
     if (context == nullptr) {
-        snprintf(text, sizeof text, "no %s context to check", name);
-        *message = text;
+        core::write_log("Driver check: no %s context to check.", name);
         return false;
     }
 
     ID3D11DeviceContext1* context1 = nullptr;
     HRESULT result = context->QueryInterface(__uuidof(ID3D11DeviceContext1),
                                              reinterpret_cast<void**>(&context1));
-    if (FAILED(result) || context1 == nullptr) {
-        snprintf(text, sizeof text, "the %s context is not an ID3D11DeviceContext1", name);
-        *message = text;
+    if (FAILED(result)) {
+        core::write_log("Driver check: the %s context is not an ID3D11DeviceContext1.", name);
         return false;
     }
 
     // Only the pointer value is compared after the release.
     context1->Release();
     if (static_cast<void*>(context1) != static_cast<void*>(context)) {
-        snprintf(text, sizeof text, "the %s context's ID3D11DeviceContext1 is a different object",
-                 name);
-        *message = text;
+        core::write_log("Driver check: the %s context's ID3D11DeviceContext1 is a different "
+                        "object.", name);
         return false;
     }
     return true;
@@ -421,14 +367,14 @@ ID3D11Buffer* create_test_buffer(ID3D11Device* device, D3D11_USAGE usage, UINT b
 }
 
 
-// `read_back_matches` copies the test buffer to the CPU and checks that its updated bytes all
-// hold `value`. It sets `is_read` to false when the copy cannot be mapped.
-bool read_back_matches(const TestDevice& test, uint8_t value, bool* is_read)
+// `check_read_back` copies the test buffer to the CPU and checks that its updated bytes all hold
+// `value`, which the update on the `name` context wrote. It logs a failure.
+[[nodiscard]] bool check_read_back(const TestDevice& test, uint8_t value, const char* name)
 {
     test.immediate->CopyResource(test.staging, test.buffer);
     D3D11_MAPPED_SUBRESOURCE mapped;
-    *is_read = SUCCEEDED(test.immediate->Map(test.staging, 0, D3D11_MAP_READ, 0, &mapped));
-    if (!*is_read) {
+    if (FAILED(test.immediate->Map(test.staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+        core::write_log("Driver check: could not read a test buffer back.");
         return false;
     }
 
@@ -438,6 +384,11 @@ bool read_back_matches(const TestDevice& test, uint8_t value, bool* is_read)
         is_match = contents[index] == value;
     }
     test.immediate->Unmap(test.staging, 0);
+
+    if (!is_match) {
+        core::write_log("Driver check: the graphics driver ignored a partial constant-buffer "
+                        "update on a %s context.", name);
+    }
     return is_match;
 }
 
@@ -445,8 +396,10 @@ bool read_back_matches(const TestDevice& test, uint8_t value, bool* is_read)
 // `check_partial_update` makes a partial DISCARD update on `context`, as `upload_trimmed`
 // does, and reads the buffer back. A driver that drops the update would leave the old
 // contents in place.
-bool check_partial_update(const TestDevice& test, ID3D11DeviceContext* context, const char* name,
-                          uint8_t value, std::string* message)
+[[nodiscard]] bool check_partial_update(const TestDevice& test,
+                                        ID3D11DeviceContext* context,
+                                        const char* name,
+                                        uint8_t value)
 {
     // Fill the buffer with a known value, then update its first bytes with another.
     const uint8_t OLD_VALUE = 0x11;
@@ -471,8 +424,9 @@ bool check_partial_update(const TestDevice& test, ID3D11DeviceContext* context, 
     if (context == test.deferred) {
         ID3D11CommandList* list = nullptr;
         HRESULT result = test.deferred->FinishCommandList(FALSE, &list);
-        if (FAILED(result) || list == nullptr) {
-            *message = format_result("could not finish a test command list", result);
+        if (FAILED(result)) {
+            core::write_log("Driver check: could not finish a test command list (0x%08lX).",
+                            static_cast<unsigned long>(result));
             return false;
         }
         test.immediate->ExecuteCommandList(list, FALSE);
@@ -480,66 +434,52 @@ bool check_partial_update(const TestDevice& test, ID3D11DeviceContext* context, 
     }
 
     // Read the buffer back and compare.
-    bool is_read = false;
-    bool is_match = read_back_matches(test, value, &is_read);
-    if (!is_read) {
-        *message = "could not read a test buffer back";
-        return false;
-    }
-    if (!is_match) {
-        char text[128];
-        snprintf(text, sizeof text,
-                 "the graphics driver ignored a partial constant-buffer update on a %s context",
-                 name);
-        *message = text;
-        return false;
-    }
-    return true;
+    bool is_updated = check_read_back(test, value, name);
+    return is_updated;
 }
 
 
 // `run_driver_checks` creates a throwaway device and checks that the driver supports and
 // applies partial constant-buffer updates on immediate and deferred contexts. The game records
-// its uploads on both kinds. On failure, `message` holds the reason.
-bool run_driver_checks(TestDevice* test, std::string* message)
+// its uploads on both kinds. Each failed check logs its reason.
+[[nodiscard]] bool run_driver_checks(TestDevice& test)
 {
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                       D3D11_SDK_VERSION, &test->device, nullptr,
-                                       &test->immediate);
-    if (FAILED(result) || test->device == nullptr) {
-        *message = format_result("could not create a Direct3D 11 device to check the driver",
-                                 result);
+                                       D3D11_SDK_VERSION, &test.device, nullptr, &test.immediate);
+    if (FAILED(result)) {
+        core::write_log("Driver check: could not create a Direct3D 11 device to check the driver "
+                        "(0x%08lX).", static_cast<unsigned long>(result));
         return false;
     }
 
     // Ask the driver whether it supports partial updates (a Direct3D 11.1 option).
     D3D11_FEATURE_DATA_D3D11_OPTIONS options = {};
-    result = test->device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options,
-                                               sizeof options);
+    result = test.device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options,
+                                              sizeof options);
     if (FAILED(result)) {
-        *message = format_result("the driver did not answer the Direct3D 11.1 options query",
-                                 result);
+        core::write_log("Driver check: the driver did not answer the Direct3D 11.1 options query "
+                        "(0x%08lX).", static_cast<unsigned long>(result));
         return false;
     }
     if (!options.ConstantBufferPartialUpdate) {
-        *message = "the graphics driver does not support partial constant-buffer updates";
+        core::write_log("Driver check: the graphics driver does not support partial "
+                        "constant-buffer updates.");
         return false;
     }
 
     // A failed deferred context stays null and fails the next check.
-    test->device->CreateDeferredContext(0, &test->deferred);
-    if (!is_own_context1(test->immediate, "immediate", message) ||
-        !is_own_context1(test->deferred, "deferred", message)) {
+    test.device->CreateDeferredContext(0, &test.deferred);
+    if (!is_own_context1(test.immediate, "immediate") ||
+        !is_own_context1(test.deferred, "deferred")) {
         return false;
     }
 
     // Apply a real partial update on each context.
-    test->buffer = create_test_buffer(test->device, D3D11_USAGE_DEFAULT,
-                                      D3D11_BIND_CONSTANT_BUFFER, 0);
-    test->staging = create_test_buffer(test->device, D3D11_USAGE_STAGING, 0,
-                                       D3D11_CPU_ACCESS_READ);
-    if (test->buffer == nullptr || test->staging == nullptr) {
-        *message = "could not create test buffers to check the driver";
+    test.buffer = create_test_buffer(test.device, D3D11_USAGE_DEFAULT,
+                                     D3D11_BIND_CONSTANT_BUFFER, 0);
+    test.staging = create_test_buffer(test.device, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
+    if (test.buffer == nullptr || test.staging == nullptr) {
+        core::write_log("Driver check: could not create test buffers to check the driver.");
         return false;
     }
 
@@ -547,8 +487,36 @@ bool run_driver_checks(TestDevice* test, std::string* message)
     // reading the value that the immediate check left.
     const uint8_t IMMEDIATE_VALUE = 0x22;
     const uint8_t DEFERRED_VALUE = 0x33;
-    return check_partial_update(*test, test->immediate, "immediate", IMMEDIATE_VALUE, message) &&
-           check_partial_update(*test, test->deferred, "deferred", DEFERRED_VALUE, message);
+    bool is_updated = check_partial_update(test, test.immediate, "immediate", IMMEDIATE_VALUE) &&
+                      check_partial_update(test, test.deferred, "deferred", DEFERRED_VALUE);
+    return is_updated;
+}
+
+
+// `check_driver` runs the driver checks on a throwaway device, logs the result, and releases
+// the device.
+[[nodiscard]] bool check_driver()
+{
+    TestDevice test = {
+        .device = nullptr,
+        .immediate = nullptr,
+        .deferred = nullptr,
+        .buffer = nullptr,
+        .staging = nullptr,
+    };
+    bool is_supported = run_driver_checks(test);
+    if (is_supported) {
+        core::write_log("Driver check: the driver supports partial constant-buffer updates.");
+    }
+
+    // Release every object of the test device that was created.
+    IUnknown* objects[] = {test.staging, test.buffer, test.deferred, test.immediate, test.device};
+    for (IUnknown* object : objects) {
+        if (object != nullptr) {
+            object->Release();
+        }
+    }
+    return is_supported;
 }
 
 
@@ -572,21 +540,15 @@ void patch_call(uint8_t* call, const uint8_t* target)
 }
 
 
-// `matches` checks that the game code at `address` holds the expected bytes.
-bool matches(const uint8_t* address, const uint8_t* bytes, size_t size)
-{
-    return memcmp(address, bytes, size) == 0;
-}
-
-
 // `ensure_jumps` places the jump stubs near the game code on first use. It returns false
 // only when the trimmed-upload stub cannot be placed; a missing small-buffer stub only turns
 // off small buffers.
-bool ensure_jumps(const uint8_t* site)
+[[nodiscard]] bool ensure_jumps(Patches& patches, const uint8_t* site)
 {
-    if (trimmed_jump == nullptr) {
-        trimmed_jump = core::place_jump_near(site, reinterpret_cast<void*>(upload_trimmed_entry));
-        if (trimmed_jump == nullptr) {
+    if (patches.trimmed_jump == nullptr) {
+        patches.trimmed_jump =
+            core::place_jump_near(site, reinterpret_cast<void*>(upload_trimmed_entry));
+        if (patches.trimmed_jump == nullptr) {
             core::write_log("No memory near the game code for the upload routine; uploads stay as "
                             "they are.");
             return false;
@@ -594,13 +556,14 @@ bool ensure_jumps(const uint8_t* site)
     }
 
     // Both small-buffer stubs are needed; otherwise, small buffers stay off at every site.
-    if (!has_small_routine) {
-        small_single_jump =
+    if (!patches.has_small_routine) {
+        patches.small_single_jump =
             core::place_jump_near(site, reinterpret_cast<void*>(upload_small_single_entry));
-        small_loop_jump =
+        patches.small_loop_jump =
             core::place_jump_near(site, reinterpret_cast<void*>(upload_small_loop_entry));
-        has_small_routine = small_single_jump != nullptr && small_loop_jump != nullptr;
-        if (!has_small_routine) {
+        patches.has_small_routine =
+            patches.small_single_jump != nullptr && patches.small_loop_jump != nullptr;
+        if (!patches.has_small_routine) {
             core::write_log("No memory near the game code for the small-buffer routine; uploads "
                             "are only trimmed.");
         }
@@ -612,24 +575,22 @@ bool ensure_jumps(const uint8_t* site)
 // `patch_uploader` points a single-slot uploader's call at the small-buffer routine, or at the
 // trimmed-upload routine when the code after the call differs from the expected bind code.
 // Both routines check the settings on each upload.
-void patch_uploader(const char* stage, uint8_t* call)
+void patch_uploader(Patches& patches, const char* stage, uint8_t* call)
 {
-    if (!matches(call, ORIGINAL_CALL, sizeof ORIGINAL_CALL)) {
-        core::write_log("The %s uploader's call does not look as expected; left alone.", stage);
-        return;
-    }
-    if (!ensure_jumps(call)) {
+    // Each signature ends with the call bytes, so that the call itself needs no check.
+    if (!ensure_jumps(patches, call)) {
         return;
     }
 
     // The small-buffer routine falls back to trimmed uploads, and the site counts for both.
-    bool is_small = has_small_routine && matches(&call[POST_CALL_OFFSET], SINGLE_POST_CALL,
-                                                 sizeof SINGLE_POST_CALL);
-    uint8_t* target = is_small ? small_single_jump : trimmed_jump;
+    const uint8_t* post_call = &call[POST_CALL_OFFSET];
+    bool is_small = patches.has_small_routine &&
+                    memcmp(post_call, SINGLE_POST_CALL, sizeof SINGLE_POST_CALL) == 0;
+    uint8_t* target = is_small ? patches.small_single_jump : patches.trimmed_jump;
     patch_call(call, target);
-    trimmed_site_count++;
+    patches.trimmed_site_count++;
     if (is_small) {
-        small_site_count++;
+        patches.small_site_count++;
         core::write_log("Small constant buffers for %s uploads, trimmed above 4 KB (call at "
                         "0x%llX, routine at 0x%llX).", stage, core::hex(call), core::hex(target));
     } else {
@@ -643,52 +604,36 @@ void patch_uploader(const char* stage, uint8_t* call)
 // `patch_loop_uploader` points a per-shader loop's call at the small-buffer routine. Loops are
 // never trimmed: without small buffers, the call stays as it is. TODO: confirm why loops are
 // not trimmed.
-void patch_loop_uploader(const char* stage, uint8_t* call)
+void patch_loop_uploader(Patches& patches, const char* stage, uint8_t* call)
 {
-    bool is_expected = matches(call, ORIGINAL_CALL, sizeof ORIGINAL_CALL) &&
-                       matches(&call[POST_CALL_OFFSET], LOOP_POST_CALL, sizeof LOOP_POST_CALL);
-    if (!is_expected) {
+    // Each signature ends with the call bytes, so that only the code after it is checked.
+    if (memcmp(&call[POST_CALL_OFFSET], LOOP_POST_CALL, sizeof LOOP_POST_CALL) != 0) {
         core::write_log("The %s per-shader constant-buffer loop does not look as expected; left "
                         "alone.", stage);
         return;
     }
-    if (!ensure_jumps(call) || !has_small_routine) {
+    if (!ensure_jumps(patches, call) || !patches.has_small_routine) {
         return;
     }
 
-    patch_call(call, small_loop_jump);
-    small_site_count++;
+    patch_call(call, patches.small_loop_jump);
+    patches.small_site_count++;
     core::write_log("Small constant buffers for the %s per-shader loop (call at 0x%llX, routine "
-                    "at 0x%llX).", stage, core::hex(call), core::hex(small_loop_jump));
+                    "at 0x%llX).", stage, core::hex(call), core::hex(patches.small_loop_jump));
 }
 
 }
 
 
-// `check_driver` runs the driver checks on a throwaway device and releases it. `message`
-// receives the result for the log.
-bool check_driver(std::string* message)
+// `install` checks the driver, then finds the six upload sites in the game code and patches
+// each one that matches. A site that is not found is logged and left alone.
+[[nodiscard]] bool install()
 {
-    TestDevice test = {
-        .device = nullptr,
-        .immediate = nullptr,
-        .deferred = nullptr,
-        .buffer = nullptr,
-        .staging = nullptr,
-    };
-    bool is_ok = run_driver_checks(&test, message);
-    if (is_ok) {
-        *message = "the driver supports partial constant-buffer updates";
+    if (!check_driver()) {
+        core::write_log("Uploads stay as they are.");
+        return false;
     }
-    release_test_device(&test);
-    return is_ok;
-}
 
-
-// `install` finds the six upload sites in the game code and patches each one that matches.
-// A site that is not found is logged and left alone.
-void install()
-{
     for (const UploaderSite& site : UPLOADERS) {
         uint8_t* found = core::find_pattern(site.signature);
         if (found == nullptr) {
@@ -696,7 +641,7 @@ void install()
                             "version, or another mod changed it).", site.stage);
             continue;
         }
-        patch_uploader(site.stage, found + site.call_offset);
+        patch_uploader(installed_patches, site.stage, found + site.call_offset);
     }
 
     for (const UploaderSite& site : LOOP_UPLOADERS) {
@@ -706,22 +651,24 @@ void install()
                             "game version, or another mod changed it).", site.stage);
             continue;
         }
-        patch_loop_uploader(site.stage, found + site.call_offset);
+        patch_loop_uploader(installed_patches, site.stage, found + site.call_offset);
     }
+    return true;
 }
 
 
 // `apply` turns trimmed uploads and small buffers on or off. The patched routines read these
 // switches on each upload, and the patches stay in place. Each state is logged only for a
 // routine that was installed.
-void apply(bool is_trim_on, bool is_small_on, bool should_log)
+void apply(bool is_trim_on, bool is_small_on)
 {
     // Trimmed uploads ("Rendering performance fix" setting).
     is_trim_enabled = is_trim_on;
-    if (trimmed_jump != nullptr && should_log) {
+    if (installed_patches.trimmed_jump != nullptr) {
         if (is_trim_on) {
             core::write_log("Constant-buffer uploads to the game's buffers: only the filled part "
-                            "(%d of %d uploaders).", trimmed_site_count, UPLOADER_COUNT);
+                            "(%d of %d uploaders).", installed_patches.trimmed_site_count,
+                            UPLOADER_COUNT);
         } else {
             core::write_log("Constant-buffer uploads to the game's buffers: full (vanilla).");
         }
@@ -729,10 +676,10 @@ void apply(bool is_trim_on, bool is_small_on, bool should_log)
 
     // Small constant buffers ("Smooth loading" setting).
     is_small_enabled = is_small_on;
-    if (has_small_routine && should_log) {
+    if (installed_patches.has_small_routine) {
         if (is_small_on) {
             core::write_log("Small constant buffers: on (%d of %d upload sites).",
-                            small_site_count, SITE_COUNT);
+                            installed_patches.small_site_count, SITE_COUNT);
         } else {
             core::write_log("Small constant buffers: off.");
         }
@@ -745,7 +692,7 @@ void apply(bool is_trim_on, bool is_small_on, bool should_log)
 void log_progress()
 {
     int created = created_count;
-    if (!has_small_routine || created == logged_created_count) {
+    if (!installed_patches.has_small_routine || created == logged_created_count) {
         return;
     }
 

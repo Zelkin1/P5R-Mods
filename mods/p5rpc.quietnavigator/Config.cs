@@ -51,31 +51,40 @@ public class Config : Configurable<Config>
     [Display(Order = 4)]
     public bool SilenceWeaknessHints { get; set; } = false;
 
+    [Category("01. Lines to silence")]
+    [DisplayName("Morgana's \"It's almost scary how good I am!\"")]
+    [Description("On = only this one Morgana line, which he says after he knocks down an enemy, is dropped: no voice " +
+                 "and no dialogue window. His other knockdown lines still play when \"Enemy knocked down\" is off. " +
+                 "Off = it plays as usual. The Morgana switch below must also be on.")]
+    [DefaultValue(false)]
+    [Display(Order = 5)]
+    public bool SilenceMorganaBoast { get; set; } = false;
+
     [Category("02. Navigators")]
     [DisplayName("Morgana")]
     [Description("On = the lines switched on above are silenced when Morgana is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 5)]
+    [Display(Order = 6)]
     public bool Morgana { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Makoto")]
     [Description("On = the lines switched on above are silenced when Makoto is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 6)]
+    [Display(Order = 7)]
     public bool Makoto { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Futaba")]
     [Description("On = the lines switched on above are silenced when Futaba is speaking.")]
     [DefaultValue(true)]
-    [Display(Order = 7)]
+    [Display(Order = 8)]
     public bool Futaba { get; set; } = true;
 
     [Category("02. Navigators")]
     [DisplayName("Akechi")]
     [Description("On = the lines switched on above are silenced when Akechi is navigating.")]
     [DefaultValue(true)]
-    [Display(Order = 8)]
+    [Display(Order = 9)]
     public bool Akechi { get; set; } = true;
 }

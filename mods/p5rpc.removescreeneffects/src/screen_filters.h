@@ -12,12 +12,10 @@ void set_removed(bool is_sprint_removed, bool is_turn_removed, bool is_leap_remo
 
 }
 
-// STALE: the high security alert pulse switch is removed.
-// Screen filters (filters.cpp): the slow bluish filter and the high security alert pulse.
+// Screen filters (filters.cpp): the low security effect of Palaces.
 namespace filters {
 
-// STALE: replaced by `install_low_security_effect`, which hooks the Palace security effect draw.
-// `install_sky_filter` hooks the field color filter draw that shows the slow bluish filter.
+// `install_low_security_effect` hooks the draw of the Palace security effect and its noise blur.
 void install_low_security_effect();
 
 void set_low_security_effect_removed(bool is_removed);

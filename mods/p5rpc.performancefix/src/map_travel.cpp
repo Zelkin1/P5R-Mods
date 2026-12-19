@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/image.h"
@@ -119,24 +120,6 @@ ScriptHandler original_panel_end = nullptr;
 void* pending_script = nullptr;
 
 
-// `read_field` reads a value at a byte offset in the script context. `memcpy` keeps the read
-// valid at any alignment.
-template <typename Value>
-Value read_field(const void* script, int offset)
-{
-    Value value;
-    memcpy(&value, static_cast<const uint8_t*>(script) + offset, sizeof value);
-    return value;
-}
-
-
-// `swap_bytes` swaps the two bytes of a 16-bit value.
-uint16_t swap_bytes(uint16_t value)
-{
-    return static_cast<uint16_t>((value >> 8) | (value << 8));
-}
-
-
 // `ScriptCursor` reads the script instructions at offsets from the one being run, the way the
 // interpreter does. In each 4-byte instruction, the first two bytes hold the opcode and the next
 // two hold the operand.
@@ -155,8 +138,8 @@ public:
         auto operand = static_cast<uint16_t>(word >> 16);
         if (is_swapped_) {
             return {
-                .opcode = swap_bytes(opcode),
-                .operand = swap_bytes(operand),
+                .opcode = _byteswap_ushort(opcode),
+                .operand = _byteswap_ushort(operand),
             };
         }
         return {
@@ -180,42 +163,33 @@ private:
 };
 
 
-// `is_local_test` checks for the four-instruction `if` at instruction `start` that tests whether
-// local `local` equals `choice`.
-bool is_local_test(const ScriptCursor& cursor, int start, int choice, int local)
-{
-    return cursor.is(start, OP_PUSHIS, choice) && cursor.is(start + 1, OP_PUSHLIX, local) &&
-           cursor.is(start + 2, OP_EQ) && cursor.is(start + 3, OP_IF);
-}
-
-
-// `is_plain_fade` checks for FADEOUT(2, 10) followed by FADE_SYNC at instruction `start`. The
-// script pushes the arguments of a function call last argument first.
-bool is_plain_fade(const ScriptCursor& cursor, int start)
-{
-    return cursor.is(start, OP_PUSHIS, PLAIN_FADE_SECOND_ARGUMENT) &&
-           cursor.is(start + 1, OP_PUSHIS, PLAIN_FADE_FIRST_ARGUMENT) &&
-           cursor.is(start + 2, OP_COMM, FADEOUT_ID) &&
-           cursor.is(start + 3, OP_COMM, FADE_SYNC_ID);
-}
-
-
 // `is_choice` checks one animation test in Fade_check_sys at instruction `start`: whether local
 // `local` equals `choice`, followed by a procedure call for the first five tests, or by the plain
 // FADEOUT(2, 10) and FADE_SYNC for the last one.
 bool is_choice(const ScriptCursor& cursor, int start, int choice, int local)
 {
     const int TEST_LENGTH = 4;                 // instructions checked by `is_local_test`
-    if (!is_local_test(cursor, start, choice, local)) {
+
+    bool is_local_test = cursor.is(start, OP_PUSHIS, choice) &&
+                         cursor.is(start + 1, OP_PUSHLIX, local) &&
+                         cursor.is(start + 2, OP_EQ) && cursor.is(start + 3, OP_IF);
+    if (!is_local_test) {
         return false;
     }
 
     // The `if` body starts right after the test.
     int body = start + TEST_LENGTH;
     if (choice < CHOICE_COUNT) {
-        return cursor.is(body, OP_CALL) && cursor.is(body + 1, OP_GOTO);
+        bool is_call = cursor.is(body, OP_CALL) && cursor.is(body + 1, OP_GOTO);
+        return is_call;
     }
-    return is_plain_fade(cursor, body);
+
+    // The script pushes the arguments of a function call last argument first.
+    bool is_plain_fade = cursor.is(body, OP_PUSHIS, PLAIN_FADE_SECOND_ARGUMENT) &&
+                         cursor.is(body + 1, OP_PUSHIS, PLAIN_FADE_FIRST_ARGUMENT) &&
+                         cursor.is(body + 2, OP_COMM, FADEOUT_ID) &&
+                         cursor.is(body + 3, OP_COMM, FADE_SYNC_ID);
+    return is_plain_fade;
 }
 
 
@@ -229,8 +203,9 @@ bool is_choice(const ScriptCursor& cursor, int start, int choice, int local)
 //
 bool matches_travel_fade(const void* script)
 {
-    auto* code = read_field<const uint32_t*>(script, CODE_OFFSET);
-    auto* header = read_field<const uint8_t*>(script, HEADER_OFFSET);
+    auto* context = static_cast<const uint8_t*>(script);
+    auto* code = core::read_at<const uint32_t*>(context, CODE_OFFSET);
+    auto* header = core::read_at<const uint8_t*>(context, HEADER_OFFSET);
     if (code == nullptr || header == nullptr) {
         return false;
     }
@@ -238,8 +213,8 @@ bool matches_travel_fade(const void* script)
     // The checks stop at the first difference; otherwise, every FLD_LMAP_FADE call elsewhere would
     // read all 39 instructions.
     bool is_swapped = (header[SWAP_FLAG_OFFSET] & 1) != 0;
-    ScriptCursor cursor(code, read_field<int32_t>(script, INDEX_OFFSET), is_swapped);
-    if (!cursor.is(0, OP_COMM, FADE_ID) || !cursor.is(LOCAL_PUSH_INDEX, OP_PUSHLIX)) {
+    ScriptCursor cursor(code, core::read_at<int32_t>(context, INDEX_OFFSET), is_swapped);
+    if (!cursor.is(0, OP_COMM, FADE_ID)) {
         return false;
     }
 
@@ -256,18 +231,6 @@ bool matches_travel_fade(const void* script)
 }
 
 
-// `is_travel_fade` checks the call with `matches_travel_fade` and counts the calls from other
-// scripts for the log.
-bool is_travel_fade(const void* script)
-{
-    bool is_match = matches_travel_fade(script);
-    if (!is_match) {
-        elsewhere_count++;
-    }
-    return is_match;
-}
-
-
 // `on_fade` replaces FLD_LMAP_FADE. In Fade_check_sys it reports the fade as done at once, and
 // the loading animation then starts over the map. Other calls, and all calls while the option is
 // off, go to the original handler.
@@ -275,10 +238,15 @@ int on_fade()
 {
     if (is_enabled) {
         void* script = *current_script;
-        if (script != nullptr && is_travel_fade(script)) {
-            pending_script = script;
-            skipped_count++;
-            return 1;
+        if (script != nullptr) {
+            if (matches_travel_fade(script)) {
+                pending_script = script;
+                skipped_count++;
+                return 1;
+            }
+
+            // `log_progress` reports the calls from other scripts.
+            elsewhere_count++;
         }
     }
     return original_fade();
@@ -348,53 +316,11 @@ ScriptHandler swap_handler(FunctionEntry* entry, ScriptHandler handler)
 }
 
 
-// `point_entries` finds the three field functions in the interpreter's tables and points them at
-// the handlers above. It returns true on success; otherwise, it sets `failure` to the reason for
-// the log. It changes nothing unless all checks pass.
-bool point_entries(const uint8_t* dispatcher, const char** failure)
-{
-    // The count check catches a wrong table address.
-    auto* modules = reinterpret_cast<const FunctionTable*>(
-        core::rip_target(dispatcher + MODULE_TABLE_LEA_OFFSET, RIP_INSTRUCTION_LENGTH));
-    const FunctionTable& field_table = modules[FIELD_MODULE];
-    if (field_table.entries == nullptr || field_table.count <= 0 ||
-        field_table.count > MAX_FUNCTION_COUNT) {
-        *failure = "the field function table does not look as expected";
-        return false;
-    }
-
-    // Entries are found by name, and their argument counts are checked; otherwise, a game update
-    // could have the mod replace the wrong functions.
-    FunctionEntry* fade = find_entry(field_table, "FLD_LMAP_FADE");
-    FunctionEntry* scene_change = find_entry(field_table, "FLD_REQ_SCN_CHANGE");
-    FunctionEntry* panel_end = find_entry(field_table, "FLD_PANEL_MAP_PROC_END");
-    if (fade == nullptr || scene_change == nullptr || panel_end == nullptr) {
-        *failure = "a script function is missing from the field table";
-        return false;
-    }
-
-    bool are_counts_expected = fade->argument_count == SCRIPT_ARGUMENT_COUNT &&
-                               scene_change->argument_count == SCRIPT_ARGUMENT_COUNT &&
-                               panel_end->argument_count == SCRIPT_ARGUMENT_COUNT;
-    if (!are_counts_expected) {
-        *failure = "a script function has an unexpected argument count";
-        return false;
-    }
-
-    // The handlers call the original handlers for every case they do not change.
-    current_script = reinterpret_cast<void* const*>(
-        core::rip_target(dispatcher + CURRENT_SCRIPT_MOV_OFFSET, RIP_INSTRUCTION_LENGTH));
-    original_fade = swap_handler(fade, on_fade);
-    original_scene_change = swap_handler(scene_change, on_scene_change);
-    original_panel_end = swap_handler(panel_end, on_panel_end);
-    return true;
-}
-
 }
 
 
-// `install` finds the flowscript interpreter and replaces the three script function handlers.
-// When a check fails, it logs why and leaves the game unchanged.
+// `install` finds the flowscript interpreter and points three entries of its field function
+// table at the handlers above. When a check fails, it logs why and leaves the game unchanged.
 void install()
 {
     uint8_t* dispatcher = core::find_pattern(DISPATCHER_SIG);
@@ -404,12 +330,43 @@ void install()
         return;
     }
 
-    const char* failure = nullptr;
-    if (!point_entries(dispatcher, &failure)) {
-        core::write_log("Fast travel: %s; the map closes the vanilla way before travelling.",
-                        failure);
+    // The count check catches a wrong table address.
+    auto* modules = reinterpret_cast<const FunctionTable*>(
+        core::rip_target(dispatcher + MODULE_TABLE_LEA_OFFSET, RIP_INSTRUCTION_LENGTH));
+    const FunctionTable& field_table = modules[FIELD_MODULE];
+    if (field_table.entries == nullptr || field_table.count <= 0 ||
+        field_table.count > MAX_FUNCTION_COUNT) {
+        core::write_log("Fast travel: the field function table does not look as expected; the "
+                        "map closes the vanilla way before travelling.");
         return;
     }
+
+    // Entries are found by name, and their argument counts are checked; otherwise, a game update
+    // could have the mod replace the wrong functions.
+    FunctionEntry* fade = find_entry(field_table, "FLD_LMAP_FADE");
+    FunctionEntry* scene_change = find_entry(field_table, "FLD_REQ_SCN_CHANGE");
+    FunctionEntry* panel_end = find_entry(field_table, "FLD_PANEL_MAP_PROC_END");
+    if (fade == nullptr || scene_change == nullptr || panel_end == nullptr) {
+        core::write_log("Fast travel: a script function is missing from the field table; the "
+                        "map closes the vanilla way before travelling.");
+        return;
+    }
+
+    bool are_counts_expected = fade->argument_count == SCRIPT_ARGUMENT_COUNT &&
+                               scene_change->argument_count == SCRIPT_ARGUMENT_COUNT &&
+                               panel_end->argument_count == SCRIPT_ARGUMENT_COUNT;
+    if (!are_counts_expected) {
+        core::write_log("Fast travel: a script function has an unexpected argument count; the "
+                        "map closes the vanilla way before travelling.");
+        return;
+    }
+
+    // The handlers call the original handlers for every case they do not change.
+    current_script = reinterpret_cast<void* const*>(
+        core::rip_target(dispatcher + CURRENT_SCRIPT_MOV_OFFSET, RIP_INSTRUCTION_LENGTH));
+    original_fade = swap_handler(fade, on_fade);
+    original_scene_change = swap_handler(scene_change, on_scene_change);
+    original_panel_end = swap_handler(panel_end, on_panel_end);
 
     is_installed = true;
     core::write_log("Fast travel: the loading animation starts over the map (flowscript "
@@ -419,10 +376,10 @@ void install()
 
 // `apply` switches the option on or off. The handlers stay installed, and `on_fade` checks the
 // switch on each call.
-void apply(bool is_on, bool should_log)
+void apply(bool is_on)
 {
     is_enabled = is_on;
-    if (!should_log || !is_installed) {
+    if (!is_installed) {
         return;
     }
 

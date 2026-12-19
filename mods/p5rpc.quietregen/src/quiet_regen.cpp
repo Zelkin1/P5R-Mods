@@ -1,6 +1,8 @@
 #include <windows.h>
 
 #include <cstring>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "core/image.h"
@@ -9,20 +11,20 @@
 
 namespace {
 
-// How a site is silenced. `NOP_CALL` replaces the 5-byte call to the sound function with a
-// 5-byte NOP. `JUMP_OVER` turns a short `je` into a `jmp` that always skips the sound call.
-enum class PatchKind {
-    NOP_CALL,
-    JUMP_OVER,
-};
+const size_t BLOCK_SIZE = 8;               // each patch stays inside one aligned 8-byte block
+
+// `nop dword ptr [rax+rax*1+0]`: one instruction, so that no thread pauses inside the patch
+const uint8_t NOP5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+const uint8_t JMP_SHORT_OPCODE[] = {0xEB};  // `jmp rel8`, in place of the `je` over the sound call
 
 // A place in the game code that plays the turn-start recovery sound. `offset` is the position
-// of the patched instruction in `signature`, and `name` is used in log lines.
+// of the patched instruction in `signature`, `patched` holds the bytes that silence the site, and
+// `name` is used in log lines.
 struct Site {
     const char* name;
     const char* signature;
     int offset;
-    PatchKind kind;
+    std::span<const uint8_t> patched;
 };
 
 // The three places that play the recovery sound at the start of a turn. Each one loads the
@@ -34,34 +36,25 @@ const Site SITES[] = {
         .signature = "66 0F 6E 45 00 0F 5B C0 F3 0F 59 43 0C F3 0F 2C C0 89 45 00 B9 07 01 00 00 "
                      "E8 ?? ?? ?? ?? 48 8D 95 60 01 00 00 48 8B CE",
         .offset = 25,
-        .kind = PatchKind::NOP_CALL,
+        .patched = NOP5,
     },
     {
         .name = "turn-start recovery #2",
         .signature = "66 0F 6E 85 50 06 00 00 0F 5B C0 F3 0F 59 43 0C F3 0F 2C C0 89 85 50 06 00 "
                      "00 B9 07 01 00 00 E8 ?? ?? ?? ?? 48 8D 55 28 48 8B CE",
         .offset = 31,
-        .kind = PatchKind::NOP_CALL,
+        .patched = NOP5,
     },
     {
         .name = "turn-start recovery #3",
         .signature = "48 8B 3D ?? ?? ?? ?? 48 85 FF 74 2C 8B 57 08 45 33 C9 8B 4F 04 41 B8 07 01 "
                      "00 00 C6 44 24 28 01",
         .offset = 10,
-        .kind = PatchKind::JUMP_OVER,
+        .patched = JMP_SHORT_OPCODE,
     },
 };
 
 const int SITE_COUNT = sizeof SITES / sizeof SITES[0];
-const size_t BLOCK_SIZE = 8;               // each patch stays inside one aligned 8-byte block
-const uint8_t CALL_OPCODE = 0xE8;          // `call rel32`
-const uint8_t JE_SHORT_OPCODE = 0x74;      // `je rel8`
-const uint8_t JMP_SHORT_OPCODE = 0xEB;     // `jmp rel8`
-
-// The recommended 5-byte NOP (`nop dword ptr [rax+rax*1+0]`). It replaces the call with one
-// instruction; with five 1-byte NOPs, a thread paused between them would run a broken
-// instruction once the call is restored.
-const uint8_t NOP5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
 
 // A found site, with the bytes that restore it (`original`) and the bytes that silence it
 // (`patched`). Only the first `length` bytes of each array are used.
@@ -78,13 +71,6 @@ bool is_silence_on = false;         // the "SilenceTurnStartRecovery" setting
 bool is_suspended = false;          // true while Reloaded-II suspends the mod
 
 
-// `holds` tells whether the patch site currently contains `bytes`.
-bool holds(const CodePatch& patch, const uint8_t* bytes)
-{
-    return memcmp(patch.address, bytes, patch.length) == 0;
-}
-
-
 // `find_block_start` returns the start of the aligned 8-byte block that contains `address`.
 uint8_t* find_block_start(const uint8_t* address)
 {
@@ -96,14 +82,6 @@ uint8_t* find_block_start(const uint8_t* address)
 size_t compute_block_offset(const uint8_t* address)
 {
     return reinterpret_cast<uintptr_t>(address) & (BLOCK_SIZE - 1);
-}
-
-
-// `is_silence_active` tells whether the patches should be applied: the setting is on and
-// Reloaded-II has not suspended the mod.
-bool is_silence_active()
-{
-    return is_silence_on && !is_suspended;
 }
 
 
@@ -139,75 +117,61 @@ void write_atomically(uint8_t* address, const uint8_t* bytes, size_t length)
 // otherwise. It returns false and writes nothing when the site holds neither.
 bool set_patch(const CodePatch& patch, bool is_applied)
 {
+    const uint8_t* target = is_applied ? patch.patched : patch.original;
+    const uint8_t* other = is_applied ? patch.original : patch.patched;
+    if (std::memcmp(patch.address, target, patch.length) == 0)
+        return true;
+
     // The search runs after every mod has started, and another mod may have patched the same
     // bytes. Writing over them would undo its change.
-    if (!holds(patch, patch.original) && !holds(patch, patch.patched)) {
+    if (std::memcmp(patch.address, other, patch.length) != 0)
         return false;
-    }
 
-    // Write only when the site does not hold the target bytes yet.
-    const uint8_t* target = is_applied ? patch.patched : patch.original;
-    if (!holds(patch, target)) {
-        write_atomically(patch.address, target, patch.length);
-    }
+    write_atomically(patch.address, target, patch.length);
     return true;
 }
 
 
-// `create_patch` fills `patch` for the instruction at `address`. It returns false when the
-// instruction does not match the site kind, or when the patch would cross an 8-byte block
-// boundary and could not be written atomically.
-bool create_patch(const Site& site, uint8_t* address, CodePatch* patch)
+// `create_patch` returns the patch of `site` for the instruction at `address`, or nothing when
+// the patch would cross an 8-byte block boundary and could not be written atomically.
+[[nodiscard]] std::optional<CodePatch> create_patch(const Site& site, uint8_t* address)
 {
-    patch->name = site.name;
-    patch->address = address;
-
-    // The opcode check is a safeguard: a wrong `offset` in `SITES` would otherwise patch the
-    // middle of another instruction.
-    if (site.kind == PatchKind::NOP_CALL && address[0] == CALL_OPCODE) {
-        patch->length = sizeof NOP5;
-        memcpy(patch->original, address, sizeof NOP5);
-        memcpy(patch->patched, NOP5, sizeof NOP5);
-    } else if (site.kind == PatchKind::JUMP_OVER && address[0] == JE_SHORT_OPCODE) {
-        patch->length = 1;
-        patch->original[0] = JE_SHORT_OPCODE;
-        patch->patched[0] = JMP_SHORT_OPCODE;
-    } else {
-        return false;
-    }
-
     // `write_atomically` can only write inside one aligned block.
+    size_t length = site.patched.size();
     size_t offset_in_block = compute_block_offset(address);
-    return offset_in_block + patch->length <= BLOCK_SIZE;
+    if (offset_in_block + length > BLOCK_SIZE)
+        return std::nullopt;
+
+    CodePatch patch = {
+        .name = site.name,
+        .address = address,
+        .length = length,
+        .original = {},
+        .patched = {},
+    };
+    std::memcpy(patch.original, address, length);
+    std::memcpy(patch.patched, site.patched.data(), length);
+    return patch;
 }
 
 
-// `apply_patch` silences the site when the setting is on and the mod is not suspended, and
-// restores the original bytes otherwise. A site changed by another mod is logged and left alone.
-void apply_patch(const CodePatch& patch)
-{
-    if (!set_patch(patch, is_silence_active())) {
-        core::write_log("The %s at 0x%llX was changed by something else; left alone.", patch.name,
-                        core::hex(patch.address));
-    }
-}
-
-
-// `apply_all_patches` updates every found site after a setting change, a suspend, or a resume,
-// then logs the resulting state.
-void apply_all_patches()
+// `set_all_patches` silences every site in `found_patches` when `is_applied` is true, and
+// restores them otherwise, then logs the resulting state. A site changed by another mod is logged.
+void set_all_patches(std::span<const CodePatch> found_patches, bool is_applied)
 {
     // Count the sites that end up silenced.
     int applied_count = 0;
-    for (const CodePatch& patch : patches) {
-        apply_patch(patch);
-        if (holds(patch, patch.patched)) {
+    for (const CodePatch& patch : found_patches) {
+        if (set_patch(patch, is_applied)) {
             applied_count++;
+        } else {
+            core::write_log("The %s at 0x%llX was changed by something else; left alone.",
+                            patch.name, core::hex(patch.address));
         }
     }
 
     // The total counts every site in `SITES`, including the ones not found at startup.
-    if (is_silence_active()) {
+    if (is_applied) {
         core::write_log("Turn-start recovery sound: silenced (%d of %d places).", applied_count,
                         SITE_COUNT);
     } else {
@@ -219,7 +183,8 @@ void apply_all_patches()
 
 
 // `mod::start` finds each site in the game code, records it, and silences it when the setting
-// is on. A site that is missing or does not match is logged and skipped; its sound stays.
+// is on. A site that is missing, or whose patch would cross an 8-byte block, is logged and
+// skipped; its sound stays.
 void mod::start(const core::Settings& settings)
 {
     is_silence_on = settings.get_bool("SilenceTurnStartRecovery");
@@ -231,17 +196,20 @@ void mod::start(const core::Settings& settings)
             continue;
         }
 
-        // Check the instruction at the site offset.
-        CodePatch patch;
-        if (!create_patch(site, &found[site.offset], &patch)) {
-            core::write_log("The %s does not look as expected; its sound stays.", site.name);
+        // The patch must fit in the 8-byte block of the site.
+        std::optional<CodePatch> patch = create_patch(site, &found[site.offset]);
+        if (!patch) {
+            core::write_log("The patch of the %s would cross an 8-byte block boundary; its sound "
+                            "stays.", site.name);
             continue;
         }
 
-        // Keep the site for later setting changes, suspends, and resumes.
-        patches.push_back(patch);
-        apply_patch(patch);
-        core::write_log("Found the %s at 0x%llX.", site.name, core::hex(patch.address));
+        // The checks of `set_patch` are not needed: the site holds the bytes just copied to
+        // `original`, and the mod cannot be suspended before `mod::start` returns.
+        patches.push_back(*patch);
+        if (is_silence_on)
+            write_atomically(patch->address, patch->patched, patch->length);
+        core::write_log("Found the %s at 0x%llX.", site.name, core::hex(patch->address));
     }
 }
 
@@ -250,7 +218,8 @@ void mod::start(const core::Settings& settings)
 void mod::apply_settings(const core::Settings& settings)
 {
     is_silence_on = settings.get_bool("SilenceTurnStartRecovery");
-    apply_all_patches();
+    bool is_applied = is_silence_on && !is_suspended;
+    set_all_patches(patches, is_applied);
 }
 
 
@@ -259,5 +228,6 @@ void mod::apply_settings(const core::Settings& settings)
 void mod::set_suspended(bool is_suspended_now)
 {
     is_suspended = is_suspended_now;
-    apply_all_patches();
+    bool is_applied = is_silence_on && !is_suspended;
+    set_all_patches(patches, is_applied);
 }

@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <optional>
 #include <string>
 
 #include "core/log.h"
@@ -46,7 +47,6 @@ cbuffer Sizes : register(b0)
     float2 output_size;
     float2 inverse_output_size;
     float render_scale;
-    float sharpness;
 };
 )";
 
@@ -73,73 +73,11 @@ void main(uint3 id : SV_DispatchThreadID)
 // The merge shader writes the DLSS color, or the scene color on fallback, with the scene alpha.
 // This alpha masks scene parts out of the bloom. Below full scale, the shader takes its maximum
 // over 3x3 render pixels, as Luma does; otherwise, light could leak at the mask edges.
-// When `sharpness` is above 0, `sharpen` sharpens the DLSS color with RCAS, the sharpening filter
-// from AMD FidelityFX FSR 1 (ffx_fsr1.h, MIT license, notice in LICENSE-FidelityFX.txt), without
-// its optional noise removal. RCAS expects colors in [0, 1], and the scene colors are HDR. They go
-// through the reversible tonemap c / (1 + max(c)) before the filter, and back after it.
 const char* const MERGE_SOURCE = R"(
 Texture2D<float4> upscaled_color : register(t0);
 Texture2D<float4> scene_color : register(t1);
 SamplerState linear_clamp : register(s0);
 RWTexture2D<float4> merged_color : register(u0);
-
-// Strongest neighbor weight, negated, as `FSR_RCAS_LIMIT` in ffx_fsr1.h. AMD set it at the limit
-// where the sharpening starts to look unnatural.
-static const float RCAS_LIMIT = 0.25 - 1.0 / 16.0;
-static const float DIVISION_EPSILON = 1e-6;
-
-// `max3` returns the largest of the three color channels.
-float max3(float3 color)
-{
-    return max(color.r, max(color.g, color.b));
-}
-
-
-// `load_tonemapped` reads the DLSS color at `position`, clamped to the output texture, and maps
-// it from HDR into [0, 1). Negative channels are read as 0.
-float3 load_tonemapped(int2 position)
-{
-    int2 last = (int2)output_size - 1;                      // bottom-right pixel position
-    int2 clamped = clamp(position, 0, last);
-    float3 loaded = upscaled_color.Load(int3(clamped, 0)).rgb;
-    float3 color = max(loaded, 0.0);
-    return color / (1.0 + max3(color));
-}
-
-
-// `sharpen` returns the RCAS-sharpened DLSS color at `position`. The output is the pixel minus
-// a weighted share of its 4 neighbors, normalized. RCAS picks the strongest neighbor weight that
-// keeps every channel in [0, 1], and `sharpness` scales it.
-//
-//       b
-//     d e f        (e: the pixel at `position`)
-//       h
-//
-float3 sharpen(int2 position)
-{
-    float3 b = load_tonemapped(position + int2(0, -1));
-    float3 d = load_tonemapped(position + int2(-1, 0));
-    float3 e = load_tonemapped(position);
-    float3 f = load_tonemapped(position + int2(1, 0));
-    float3 h = load_tonemapped(position + int2(0, 1));
-
-    // `-hit_min` and `hit_max` are the neighbor weights at which a channel would reach 0 and 1.
-    // The weight `lobe` is negative, and RCAS keeps it at or above `-RCAS_LIMIT`. The epsilon
-    // guards the division when a channel is 0 in all 4 neighbors.
-    float3 ring_min = min(min(b, d), min(f, h));
-    float3 ring_max = max(max(b, d), max(f, h));
-    float3 hit_min = min(ring_min, e) / max(4.0 * ring_max, DIVISION_EPSILON);
-    float3 hit_max = (1.0 - max(ring_max, e)) / (4.0 * ring_min - 4.0);
-    float3 lobes = max(-hit_min, hit_max);
-    float weakest_lobe = max3(lobes);
-    float lobe = max(-RCAS_LIMIT, min(weakest_lobe, 0.0)) * sharpness;
-
-    // The inverse tonemap maps the result back to HDR. The epsilon guards the division when a
-    // channel reaches 1.
-    float3 sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
-    return sharpened / max(1.0 - max3(sharpened), DIVISION_EPSILON);
-}
-
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -160,13 +98,7 @@ void main(uint3 id : SV_DispatchThreadID)
     } else {
         alpha = scene_color.SampleLevel(linear_clamp, uv, 0).a;
     }
-    float3 color;
-    [branch]
-    if (sharpness > 0.0) {
-        color = sharpen(id.xy);
-    } else {
-        color = upscaled_color.SampleLevel(linear_clamp, uv, 0).rgb;
-    }
+    float3 color = upscaled_color.SampleLevel(linear_clamp, uv, 0).rgb;
     merged_color[id.xy] = float4(color, alpha);
 }
 )";
@@ -179,8 +111,7 @@ struct ShaderConstants {
     float output_size[2];
     float inverse_output_size[2];
     float render_scale;
-    float sharpness;
-    float padding[2];
+    float padding[3];
 };
 
 // Shaders and states that `create_pipeline` creates once.
@@ -222,10 +153,6 @@ struct Feature {
 // Set when the compute shaders or DLSS could not start. It is atomic because the render hooks
 // read it through `is_unavailable` on another thread. TODO: confirm which thread.
 std::atomic<bool> is_dlss_unavailable = false;
-
-// RCAS strength from 0 (off) to 1, set by `set_sharpness` from the mod settings. It is atomic
-// because the settings can change while the render thread reads it. TODO: confirm which thread.
-std::atomic<float> requested_sharpness = 0.0f;
 bool has_started = false;
 Feature feature = {};
 
@@ -252,32 +179,31 @@ std::wstring convert_to_wide(const std::string& text)
 }
 
 
-// `create_compute_shader` compiles `body` after the shared constant buffer, and creates the
-// compute shader in `shader`.
-bool create_compute_shader(ID3D11Device* device, const char* body,
-                           ComPtr<ID3D11ComputeShader>* shader)
+// `create_compute_shader` compiles `body` after the shared constant buffer, and returns the
+// compute shader, or null on failure.
+ComPtr<ID3D11ComputeShader> create_compute_shader(ID3D11Device* device, const char* body)
 {
     std::string source = std::string(CONSTANTS_SOURCE) + body;
     ComPtr<ID3DBlob> code = shaders::compile(source.c_str(), "cs_5_0");
     if (code == nullptr) {
-        return false;
+        return nullptr;
     }
 
+    ComPtr<ID3D11ComputeShader> shader;
     HRESULT result = device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
-                                                 nullptr, shader->ReleaseAndGetAddressOf());
-    return SUCCEEDED(result);
+                                                 nullptr, &shader);
+    if (FAILED(result)) {
+        return nullptr;
+    }
+    return shader;
 }
 
 
 // `create_pipeline` creates the decode and merge shaders, their constant buffer, and the
-// bilinear clamp sampler that the merge shader uses.
-bool create_pipeline(ID3D11Device* device)
+// bilinear clamp sampler that the merge shader uses. On failure, it logs the failure and returns
+// an empty `Pipeline`.
+Pipeline create_pipeline(ID3D11Device* device)
 {
-    if (!create_compute_shader(device, DECODE_SOURCE, &pipeline.decode) ||
-        !create_compute_shader(device, MERGE_SOURCE, &pipeline.merge)) {
-        return false;
-    }
-
     // `write_constants` fills the buffer with `UpdateSubresource` on each upscaled frame.
     D3D11_BUFFER_DESC buffer = {
         .ByteWidth = sizeof(ShaderConstants),
@@ -299,33 +225,38 @@ bool create_pipeline(ID3D11Device* device)
         .MinLOD = 0,
         .MaxLOD = D3D11_FLOAT32_MAX,
     };
-    return SUCCEEDED(device->CreateBuffer(&buffer, nullptr, &pipeline.constants)) &&
-           SUCCEEDED(device->CreateSamplerState(&sampler, &pipeline.linear_clamp));
+
+    // The merge shader is not compiled after the decode shader failed.
+    Pipeline created = {};
+    created.decode = create_compute_shader(device, DECODE_SOURCE);
+    if (created.decode != nullptr) {
+        created.merge = create_compute_shader(device, MERGE_SOURCE);
+    }
+    bool is_created = created.merge != nullptr &&
+                      SUCCEEDED(device->CreateBuffer(&buffer, nullptr, &created.constants)) &&
+                      SUCCEEDED(device->CreateSamplerState(&sampler, &created.linear_clamp));
+    if (!is_created) {
+        core::write_log("DLSS is off: the mod's compute shaders could not be created.");
+        return {};
+    }
+    return created;
 }
 
 
-// `start` creates the compute shaders and starts NGX, the NVIDIA library that runs DLSS, on the
-// game device. A failure sets `is_dlss_unavailable`, and the render hooks then stop upscaling.
-void start(ID3D11Device* device)
+// `start_ngx` starts NGX, the NVIDIA library that runs DLSS, on the game device. It returns
+// false on failure.
+bool start_ngx(ID3D11Device* device)
 {
-    // Without the shaders, `pipeline.merge` stays null and `upscale` does nothing.
-    if (!create_pipeline(device)) {
-        pipeline = {};
-        is_dlss_unavailable = true;
-        core::write_log("DLSS is off: the mod's compute shaders could not be created.");
-        return;
-    }
-
     // NGX looks for the DLSS library in the mod folder.
     std::string error;
     std::wstring feature_folder = convert_to_wide(core::mod_directory());
-    if (!ngx::start(device, feature_folder, &error) || !ngx::is_dlss_available(&error)) {
-        is_dlss_unavailable = true;
+    if (!ngx::start(device, feature_folder, &error)) {
         core::write_log("DLSS is off: %s. Frames scale up with bilinear filtering.",
                         error.c_str());
-        return;
+        return false;
     }
     core::write_log("DLSS started.");
+    return true;
 }
 
 
@@ -433,9 +364,8 @@ ID3D11UnorderedAccessView* find_uav(ID3D11Device* device, CachedView* cache,
 }
 
 
-// `write_constants` uploads the render and output sizes of this frame, and the RCAS strength
-// `sharpness`, for both compute shaders.
-void write_constants(ID3D11DeviceContext* immediate, const FrameInputs& inputs, float sharpness)
+// `write_constants` uploads the render and output sizes of this frame for both compute shaders.
+void write_constants(ID3D11DeviceContext* immediate, const FrameInputs& inputs)
 {
     float render_width  = static_cast<float>(inputs.render_size.width);
     float render_height = static_cast<float>(inputs.render_size.height);
@@ -450,7 +380,6 @@ void write_constants(ID3D11DeviceContext* immediate, const FrameInputs& inputs, 
         .output_size = {output_width, output_height},
         .inverse_output_size = {1.0f / output_width, 1.0f / output_height},
         .render_scale = render_height / output_height,
-        .sharpness = sharpness,
         .padding = {},
     };
     immediate->UpdateSubresource(pipeline.constants.Get(), 0, nullptr, &constants, 0, 0);
@@ -523,14 +452,15 @@ void log_failure(const char* step, NVSDK_NGX_Result result)
 }
 
 
-// `prepare_feature` keeps a DLSS feature for the frame's render and output sizes, and replaces
-// the old feature when a size changes. It sets `is_new` after it creates one.
-bool prepare_feature(ID3D11DeviceContext* immediate, const FrameInputs& inputs, bool* is_new)
+// `prepare_feature` creates the DLSS feature in `feature` when none exists, or when its sizes
+// differ from those of the frame. It returns whether it created a feature, or nothing on failure.
+[[nodiscard]] std::optional<bool> prepare_feature(ID3D11DeviceContext* immediate,
+                                                  const FrameInputs& inputs)
 {
     bool is_current = feature.handle != nullptr && feature.render_size == inputs.render_size &&
                       feature.output_size == inputs.output_size;
     if (is_current) {
-        return true;
+        return false;
     }
 
     if (feature.handle != nullptr) {
@@ -538,7 +468,7 @@ bool prepare_feature(ID3D11DeviceContext* immediate, const FrameInputs& inputs, 
         feature = {};
     }
 
-    // DLSS gets the scene color before tone mapping, in HDR, and motion vectors at the render
+    // DLSS receives the scene color before tone mapping, in HDR, and motion vectors at the render
     // size. TODO: confirm that the scene color is linear HDR.
     int flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     NVSDK_NGX_DLSS_Create_Params create = {
@@ -557,12 +487,11 @@ bool prepare_feature(ID3D11DeviceContext* immediate, const FrameInputs& inputs, 
     if (NVSDK_NGX_FAILED(result) || feature.handle == nullptr) {
         feature = {};
         log_failure("feature creation", result);
-        return false;
+        return std::nullopt;
     }
 
     feature.render_size = inputs.render_size;
     feature.output_size = inputs.output_size;
-    *is_new = true;
     core::write_log("DLSS feature created: %ux%u to %ux%u.", inputs.render_size.width,
                     inputs.render_size.height, inputs.output_size.width,
                     inputs.output_size.height);
@@ -570,18 +499,13 @@ bool prepare_feature(ID3D11DeviceContext* immediate, const FrameInputs& inputs, 
 }
 
 
-// `evaluate` has DLSS write the upscaled scene color to `targets.upscaled`. It returns false
-// when the feature cannot be created or DLSS fails.
-bool evaluate(ID3D11DeviceContext* immediate, const FrameInputs& inputs)
+// `evaluate` has DLSS write the upscaled scene color to `targets.upscaled` with `feature`, which is
+// new in the current frame when `is_new` is true. It returns false when DLSS fails.
+bool evaluate(ID3D11DeviceContext* immediate, const FrameInputs& inputs, bool is_new)
 {
-    bool is_new = false;
-    if (!prepare_feature(immediate, inputs, &is_new)) {
-        return false;
-    }
-
     // The DLSS history is reset on a new feature, and after a frame without upscaling; it would
     // otherwise blend in stale frames. The decode shader already gives the motion vectors in
-    // render pixels, and their scale stays 1. The fields are set one by one: with a designated
+    // render pixels, and their scale is set to 1. The fields are set one by one: with a designated
     // initializer, GCC's -Wmissing-field-initializers would ask for all 30 SDK struct fields.
     NVSDK_NGX_D3D11_DLSS_Eval_Params evaluation = {};
     evaluation.Feature.pInColor = inputs.color.Get();
@@ -633,15 +557,18 @@ bool has_matching_sizes(const FrameInputs& inputs)
 
 // `upscale` runs on the immediate context, after the scene and before its post-processing. It
 // decodes the motion vectors, runs DLSS, and writes the result with the scene alpha to
-// `inputs.merged`, sharpened when the RCAS strength is above 0.
+// `inputs.merged`.
 void upscale(ID3D11DeviceContext* immediate, const FrameInputs& inputs)
 {
-    // NGX starts on the first upscaled frame, on the device of the immediate context.
+    // The compute shaders and NGX start on the first upscaled frame, on the device of the
+    // immediate context. After a failure, the render hooks stop upscaling, and without the
+    // shaders, `upscale` does nothing.
     ComPtr<ID3D11Device> device;
     immediate->GetDevice(&device);
     if (!has_started) {
         has_started = true;
-        start(device.Get());
+        pipeline = create_pipeline(device.Get());
+        is_dlss_unavailable = pipeline.merge == nullptr || !start_ngx(device.Get());
     }
     if (pipeline.merge == nullptr || !prepare_targets(device.Get(), inputs)) {
         return;
@@ -656,20 +583,14 @@ void upscale(ID3D11DeviceContext* immediate, const FrameInputs& inputs)
     if (color == nullptr || motion == nullptr || merged == nullptr) {
         return;
     }
-    float sharpness = requested_sharpness.load(std::memory_order_relaxed);
-    write_constants(immediate, inputs, sharpness);
+    write_constants(immediate, inputs);
 
     bool is_upscaled = false;
     if (!is_dlss_unavailable && has_matching_sizes(inputs)) {
         run_compute(immediate, pipeline.decode.Get(), &motion, 1, targets.motion_uav.Get(),
                     inputs.render_size);
-        is_upscaled = evaluate(immediate, inputs);
-    }
-
-    // The sharpening runs only on the DLSS output. On fallback, the merge shader reads the scene
-    // color at the render size, and `sharpen` would read it at output pixel positions.
-    if (!is_upscaled && sharpness > 0.0f) {
-        write_constants(immediate, inputs, 0.0f);
+        std::optional<bool> is_new = prepare_feature(immediate, inputs);
+        is_upscaled = is_new.has_value() && evaluate(immediate, inputs, *is_new);
     }
 
     // The post-processing reads the merged texture in place of the scene color. The merge shader
@@ -692,13 +613,6 @@ void upscale(ID3D11DeviceContext* immediate, const FrameInputs& inputs)
 bool is_unavailable()
 {
     return is_dlss_unavailable;
-}
-
-
-// `set_sharpness` sets the RCAS strength for the next frames, from 0 (off) to 1.
-void set_sharpness(float sharpness)
-{
-    requested_sharpness = sharpness;
 }
 
 }

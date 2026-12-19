@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
-using Reloaded.Mod.Interfaces.Structs;
 
 namespace P5RMods.Shim;
 
@@ -29,14 +28,4 @@ public class Config : Configurable<Config>
     [DefaultValue(true)]
     [Display(Order = 2)]
     public bool FixAttachedMotion { get; set; } = true;
-
-    [Category("01. Upscaling")]
-    [DisplayName("Sharpening")]
-    [Description("Sharpens the DLSS image with AMD's RCAS filter, before the bloom and the interface. " +
-                 "0% = no sharpening, 100% = the most; applies straight away.")]
-    [DefaultValue(20)]
-    [Display(Order = 3)]
-    [SliderControlParams(minimum: 0, maximum: 100, smallChange: 1, largeChange: 10, tickFrequency: 10, isSnapToTickEnabled: false,
-        tickPlacement: SliderControlTickPlacement.BottomRight, showTextField: true, isTextFieldEditable: true, textValidationRegex: "\\d{1,3}")]
-    public int Sharpening { get; set; } = 20;
 }

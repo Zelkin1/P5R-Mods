@@ -1,5 +1,6 @@
 #include <atomic>
 #include <cstdint>
+#include <iterator>
 
 #include "core/hook.h"
 #include "core/image.h"
@@ -67,55 +68,49 @@ using DashFilterUpdateFn = intptr_t(intptr_t task, float frame_time);
 // camera speed effect). Their callers ignore the return value.
 using SubmitBlurFn = intptr_t(intptr_t parameters);
 
-// One effect whose blur can be removed: its update function and the blur call inside it.
-// `function` and `call` stay null when their signature is not found.
+// One effect whose blur can be removed, and the signatures that find it in the game code.
 struct Effect {
-    Source source;
-    const char* name;
-    const char* function_signature;
-    const char* call_signature;
-    int call_offset;
-    int length;
-    uint8_t* function;
-    uint8_t* call;
-    bool is_usable;
+    const char* name;                  // effect name in the log
+    const char* function_signature;    // start of the update function
+    const char* call_signature;        // code around the blur submit call
+    int call_offset;                   // bytes from the start of `call_signature` to the call
+    int length;                        // size of the update function in bytes
 };
 
 const int SPRINT_EFFECT_INDEX = 0;    // index of the camera speed effect in `effects`
 
-Effect effects[] = {
+const Effect effects[] = {
     {
-        .source = Source::SPRINT,
         .name = "sprint camera effect",
         .function_signature = CAMERA_SPEED_EFFECT_SIGNATURE,
         .call_signature = CAMERA_BLUR_CALL_SIGNATURE,
         .call_offset = CAMERA_BLUR_CALL_OFFSET,
         .length = CAMERA_SPEED_EFFECT_LENGTH,
-        .function = nullptr,
-        .call = nullptr,
-        .is_usable = false,
     },
     {
-        .source = Source::TARGET_LEAP,
         .name = "target-point leap effect",
         .function_signature = DASH_FILTER_UPDATE_SIGNATURE,
         .call_signature = DASH_BLUR_CALL_SIGNATURE,
         .call_offset = DASH_BLUR_CALL_OFFSET,
         .length = DASH_FILTER_UPDATE_LENGTH,
-        .function = nullptr,
-        .call = nullptr,
-        .is_usable = false,
     },
+};
+
+const int EFFECT_COUNT = std::ssize(effects);
+
+// Game functions of the effects that passed the checks of `find_usable_effects`.
+struct UsableEffects {
+    uint8_t* functions[EFFECT_COUNT];    // update function of each effect in `effects`, or null
+    uint8_t* submit_radial_blur;         // radial blur submit function, or null
 };
 
 // The running effect is tracked per thread; otherwise, a blur pass that another thread submits
 // during an effect update would be dropped too.
 thread_local Source running_source = Source::NONE;
 
-// Switch values until `set_removed` applies the mod settings, and the number of passes dropped
-// for each effect.
-std::atomic<bool> is_sprint_blur_removed = true;
-std::atomic<bool> is_turn_blur_removed = true;
+// The switches set by `set_removed`, and the number of passes dropped for each effect.
+std::atomic<bool> is_sprint_blur_removed = false;
+std::atomic<bool> is_turn_blur_removed = false;
 std::atomic<bool> is_leap_blur_removed = false;
 std::atomic<int> dropped_sprint = 0;
 std::atomic<int> dropped_leap = 0;
@@ -125,16 +120,6 @@ CameraSpeedEffectFn* original_camera_speed_effect = nullptr;
 DashFilterUpdateFn* original_dash_filter_update = nullptr;
 SubmitBlurFn* original_submit_radial_blur = nullptr;
 SubmitBlurFn* original_submit_turn_blur = nullptr;
-
-
-// `count_drop` counts one dropped blur pass and writes `first_message` to the log for the first
-// one only; otherwise, the log would get a line each frame.
-void count_drop(std::atomic<int>* counter, const char* first_message)
-{
-    if (++*counter == 1) {
-        core::write_log("%s", first_message);
-    }
-}
 
 
 // `on_camera_speed_effect` marks the sprint effect as running on this thread during the original
@@ -168,12 +153,17 @@ intptr_t on_dash_filter_update(intptr_t task, float frame_time)
 intptr_t on_submit_radial_blur(intptr_t parameters)
 {
     Source source = running_source;
+
+    // Only the first dropped pass of each effect is logged; otherwise, a log line would be
+    // written each frame.
     if (source == Source::SPRINT && is_sprint_blur_removed) {
-        count_drop(&dropped_sprint, "Removed the sprint blur (shown once per session).");
+        if (dropped_sprint.fetch_add(1) == 0)
+            core::write_log("Removed the sprint blur (shown once per session).");
         return 0;
     }
     if (source == Source::TARGET_LEAP && is_leap_blur_removed) {
-        count_drop(&dropped_leap, "Removed the target-point leap blur (shown once per session).");
+        if (dropped_leap.fetch_add(1) == 0)
+            core::write_log("Removed the target-point leap blur (shown once per session).");
         return 0;
     }
     return original_submit_radial_blur(parameters);
@@ -185,17 +175,18 @@ intptr_t on_submit_radial_blur(intptr_t parameters)
 intptr_t on_submit_turn_blur(intptr_t parameters)
 {
     if (running_source == Source::SPRINT && is_turn_blur_removed) {
-        count_drop(&dropped_turn, "Removed the camera-turn blur (shown once per session).");
+        if (dropped_turn.fetch_add(1) == 0)
+            core::write_log("Removed the camera-turn blur (shown once per session).");
         return 0;
     }
     return original_submit_turn_blur(parameters);
 }
 
 
-// `is_inside` tells whether `address` lies in the code of the effect update function.
-bool is_inside(const uint8_t* address, const Effect& effect)
+// `is_inside` tells whether `address` lies in the `length` bytes of code that start at `function`.
+bool is_inside(const uint8_t* address, const uint8_t* function, int length)
 {
-    return address >= effect.function && address < effect.function + effect.length;
+    return address >= function && address < &function[length];
 }
 
 
@@ -208,49 +199,54 @@ uint8_t* find_with_offset(const char* signature, int offset)
 }
 
 
-// `select_usable_effects` marks the effects whose blur call lies inside their update function and
-// calls the same radial blur submit function as the other usable effects. It returns that submit
-// function, or null when no effect is usable.
-uint8_t* select_usable_effects()
+// `find_usable_effects` returns the radial blur submit function, and the update function of each
+// effect whose blur call lies inside it and calls that submit function; other entries are null.
+UsableEffects find_usable_effects()
 {
-    uint8_t* submit_radial_blur = nullptr;
-    for (Effect& effect : effects) {
+    UsableEffects usable = {};
+    for (int i = 0; i < EFFECT_COUNT; i++) {
+        uint8_t* function = core::find_pattern(effects[i].function_signature);
+        uint8_t* call = find_with_offset(effects[i].call_signature, effects[i].call_offset);
+
         // A missing signature leaves the effect unhooked.
-        if (effect.function == nullptr || effect.call == nullptr) {
+        if (function == nullptr || call == nullptr) {
             core::write_log("Could not find the %s (unsupported game version, or another mod has "
-                            "changed it); its blur stays.", effect.name);
+                            "changed it); its blur stays.", effects[i].name);
             continue;
         }
 
         // A call outside the function, or to another submit function, would mean the signature
         // matched code it was not made for.
-        uint8_t* target = core::call_target(effect.call);
-        bool is_other_target = submit_radial_blur != nullptr && target != submit_radial_blur;
-        if (!is_inside(effect.call, effect) || is_other_target) {
+        uint8_t* target = core::call_target(call);
+        bool is_other_target =
+            usable.submit_radial_blur != nullptr && target != usable.submit_radial_blur;
+        if (!is_inside(call, function, effects[i].length) || is_other_target) {
             core::write_log("The %s at 0x%llX does not look as expected (unsupported game "
-                            "version); its blur stays.", effect.name, core::hex(effect.function));
+                            "version); its blur stays.", effects[i].name, core::hex(function));
             continue;
         }
 
-        submit_radial_blur = target;
-        effect.is_usable = true;
+        usable.submit_radial_blur = target;
+        usable.functions[i] = function;
     }
-    return submit_radial_blur;
+    return usable;
 }
 
 
-// `find_turn_blur` checks the turn blur call found in the camera speed effect and returns the turn
-// blur submit function, or null when it cannot be used. The turn blur hook only drops passes while
-// the camera speed effect runs; without the speed effect hook, it would never drop anything.
-uint8_t* find_turn_blur(uint8_t* turn_call)
+// `find_turn_blur` finds the turn blur call inside `speed_effect`, the camera speed effect, and
+// returns the turn blur submit function, or null when it cannot be used.
+uint8_t* find_turn_blur(const uint8_t* speed_effect)
 {
-    const Effect& speed_effect = effects[SPRINT_EFFECT_INDEX];
-    if (!speed_effect.is_usable || turn_call == nullptr) {
+    uint8_t* turn_call = find_with_offset(CAMERA_TURN_CALL_SIGNATURE, CAMERA_TURN_CALL_OFFSET);
+
+    // The turn blur hook drops passes only while the camera speed effect runs, so that it needs
+    // the speed effect hook.
+    if (speed_effect == nullptr || turn_call == nullptr) {
         core::write_log("Could not find the camera-turn blur (unsupported game version, or "
                         "another mod has changed it); it stays.");
         return nullptr;
     }
-    if (!is_inside(turn_call, speed_effect)) {
+    if (!is_inside(turn_call, speed_effect, CAMERA_SPEED_EFFECT_LENGTH)) {
         core::write_log("The camera-turn blur call at 0x%llX is not inside the camera speed "
                         "effect (unsupported game version); it stays.", core::hex(turn_call));
         return nullptr;
@@ -265,23 +261,16 @@ uint8_t* find_turn_blur(uint8_t* turn_call)
 // them. Each effect that cannot be found or checked keeps its blur, and the log says why.
 void install()
 {
-    // Find each update function and the blur calls inside them.
-    for (Effect& effect : effects) {
-        effect.function = core::find_pattern(effect.function_signature);
-        effect.call = find_with_offset(effect.call_signature, effect.call_offset);
-    }
-    uint8_t* turn_call = find_with_offset(CAMERA_TURN_CALL_SIGNATURE, CAMERA_TURN_CALL_OFFSET);
-
     // Check the calls, and get the submit functions they call.
-    uint8_t* submit_radial_blur = select_usable_effects();
-    if (submit_radial_blur == nullptr) {
+    UsableEffects usable = find_usable_effects();
+    if (usable.submit_radial_blur == nullptr) {
         return;
     }
-    uint8_t* submit_turn_blur = find_turn_blur(turn_call);
+    uint8_t* submit_turn_blur = find_turn_blur(usable.functions[SPRINT_EFFECT_INDEX]);
 
     // Create every hook before switching any on; otherwise, a replacement function could run
     // before its pointer to the original function is set.
-    if (!core::create_hook(submit_radial_blur, on_submit_radial_blur,
+    if (!core::create_hook(usable.submit_radial_blur, on_submit_radial_blur,
                            &original_submit_radial_blur)) {
         return;
     }
@@ -289,31 +278,36 @@ void install()
         !core::create_hook(submit_turn_blur, on_submit_turn_blur, &original_submit_turn_blur)) {
         submit_turn_blur = nullptr;
     }
-    for (Effect& effect : effects) {
-        if (!effect.is_usable) {
+    for (int i = 0; i < EFFECT_COUNT; i++) {
+        if (usable.functions[i] == nullptr) {
             continue;
         }
-        if (effect.source == Source::SPRINT) {
-            effect.is_usable = core::create_hook(effect.function, on_camera_speed_effect,
-                                                 &original_camera_speed_effect);
+
+        bool is_hooked = false;
+        if (i == SPRINT_EFFECT_INDEX) {
+            is_hooked = core::create_hook(usable.functions[i], on_camera_speed_effect,
+                                          &original_camera_speed_effect);
         } else {
-            effect.is_usable = core::create_hook(effect.function, on_dash_filter_update,
-                                                 &original_dash_filter_update);
+            is_hooked = core::create_hook(usable.functions[i], on_dash_filter_update,
+                                          &original_dash_filter_update);
         }
+        if (!is_hooked)
+            usable.functions[i] = nullptr;
     }
 
     // Switch the hooks on, the submit functions first.
-    core::enable_hook(submit_radial_blur);
+    core::enable_hook(usable.submit_radial_blur);
     if (submit_turn_blur != nullptr) {
         core::enable_hook(submit_turn_blur);
     }
-    for (Effect& effect : effects) {
-        if (effect.is_usable && core::enable_hook(effect.function)) {
-            core::write_log("Hooked the %s at 0x%llX.", effect.name, core::hex(effect.function));
+    for (int i = 0; i < EFFECT_COUNT; i++) {
+        if (usable.functions[i] != nullptr && core::enable_hook(usable.functions[i])) {
+            core::write_log("Hooked the %s at 0x%llX.", effects[i].name,
+                            core::hex(usable.functions[i]));
         }
     }
 
-    core::write_log("Hooked the radial blur at 0x%llX.", core::hex(submit_radial_blur));
+    core::write_log("Hooked the radial blur at 0x%llX.", core::hex(usable.submit_radial_blur));
     if (submit_turn_blur != nullptr) {
         core::write_log("Hooked the camera-turn blur at 0x%llX.", core::hex(submit_turn_blur));
     }

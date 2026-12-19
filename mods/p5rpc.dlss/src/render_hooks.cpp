@@ -1,8 +1,10 @@
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <string>
 
 #include "core/hook.h"
@@ -15,7 +17,6 @@ namespace {
 
 using dlss::ComPtr;
 using dlss::FrameInputs;
-using dlss::Phase;
 using dlss::ShaderRole;
 using dlss::Size;
 
@@ -37,6 +38,17 @@ enum ContextSlot {
     RS_SET_VIEWPORTS = 44,
     EXECUTE_COMMAND_LIST = 58,
     FINISH_COMMAND_LIST = 114,
+};
+
+// The passes of a scene frame, in the order the engine draws them. Code compares phases with
+// `<`, so the order of the values matters.
+enum class Phase {
+    SHADOWS,
+    REFLECTION,
+    GBUFFER,
+    LIGHTING,
+    DEFERRED,
+    POST,
 };
 
 struct KnownShader {
@@ -71,6 +83,23 @@ const int PENDING_LIMIT = 4;                   // split frames that wait for the
 const int DISCARDED_LIMIT = 16;                // buffers that one split frame can track
 const int SCENE_IDLE_FRAME_LIMIT = 120;        // frames without a g-buffer, 2 s at 60 FPS
 const uint32_t CRC_POLYNOMIAL = 0xEDB88320;    // standard CRC-32 polynomial, bit-reversed
+
+// Remainder of each byte value for the zlib CRC-32, by which Luma identifies shaders.
+constexpr std::array<uint32_t, 256> CRC_TABLE = [] {
+    std::array<uint32_t, 256> table = {};
+    for (uint32_t index = 0; index < 256; index++) {
+        uint32_t value = index;
+        for (int bit = 0; bit < 8; bit++) {
+            bool is_low_bit_set = (value & 1) != 0;
+            value >>= 1;
+            if (is_low_bit_set) {
+                value ^= CRC_POLYNOMIAL;
+            }
+        }
+        table[index] = value;
+    }
+    return table;
+}();
 
 using Context = ID3D11DeviceContext;
 using CreatePixelShaderFunction = HRESULT (*)(ID3D11Device*, const void*, SIZE_T,
@@ -145,9 +174,7 @@ ExecuteFunction original_execute = nullptr;
 FinishFunction original_finish = nullptr;
 PresentFrameFunction original_present_frame = nullptr;
 
-// The CRC-32 table holds the remainder of each byte value, indexed by that byte. The shader table
-// holds the created shaders that had a known role, in creation order, then unused entries.
-uint32_t crc_table[256];
+// Created shaders with a known role, in creation order, then unused entries.
 ShaderEntry shader_table[SHADER_TABLE_SIZE];
 std::atomic<int> shader_count = 0;
 std::mutex shader_mutex;
@@ -156,7 +183,8 @@ std::mutex shader_mutex;
 // counts the game's presents, because it could run on another thread than the render thread.
 // The first target bind after the count changes starts a new frame.
 std::atomic<Context*> scene_context = nullptr;
-std::atomic<bool> is_enabled_now = true;
+// Off until `mod::start` applies the settings, so that no frame is upscaled before then.
+std::atomic<bool> is_enabled_now = false;
 std::atomic<uint32_t> present_count = 0;
 std::mutex pending_mutex;
 std::atomic<int> pending_count = 0;
@@ -168,46 +196,15 @@ SceneFrame& frame = *new SceneFrame();
 std::array<PendingFrame, PENDING_LIMIT>& pending = *new std::array<PendingFrame, PENDING_LIMIT>();
 
 
-// `fill_crc_table` fills `crc_table` for the standard CRC-32 (the zlib one), which Luma uses
-// to identify shaders.
-void fill_crc_table()
-{
-    for (uint32_t index = 0; index < 256; index++) {
-        uint32_t value = index;
-        for (int bit = 0; bit < 8; bit++) {
-            bool is_low_bit_set = (value & 1) != 0;
-            value >>= 1;
-            if (is_low_bit_set) {
-                value ^= CRC_POLYNOMIAL;
-            }
-        }
-        crc_table[index] = value;
-    }
-}
-
-
 // `compute_crc` returns the CRC-32 of `size` bytes at `data`.
 uint32_t compute_crc(const void* data, size_t size)
 {
     const auto* bytes = static_cast<const uint8_t*>(data);
     uint32_t crc = 0xFFFFFFFF;
     for (size_t index = 0; index < size; index++) {
-        crc = crc_table[(crc ^ bytes[index]) & 0xFF] ^ (crc >> 8);
+        crc = CRC_TABLE[(crc ^ bytes[index]) & 0xFF] ^ (crc >> 8);
     }
     return ~crc;
-}
-
-
-// `find_known_role` returns the role of the shader bytecode with this CRC-32, or `NONE` for a
-// shader that the hooks do not track.
-ShaderRole find_known_role(uint32_t crc)
-{
-    for (const KnownShader& known : KNOWN_SHADERS) {
-        if (known.crc == crc) {
-            return known.role;
-        }
-    }
-    return ShaderRole::NONE;
 }
 
 
@@ -258,18 +255,20 @@ HRESULT on_create_pixel_shader(ID3D11Device* device, const void* code, SIZE_T si
                                ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader)
 {
     HRESULT result = original_create_pixel_shader(device, code, size, linkage, shader);
-    if (SUCCEEDED(result) && shader != nullptr && *shader != nullptr) {
-        ShaderRole role = find_known_role(compute_crc(code, size));
-        record_shader(*shader, role);
+    if (FAILED(result) || shader == nullptr) {
+        return result;
     }
+
+    // Shaders that the hooks do not track get the role `NONE`.
+    uint32_t crc = compute_crc(code, size);
+    ShaderRole role = ShaderRole::NONE;
+    for (const KnownShader& known : KNOWN_SHADERS) {
+        if (known.crc == crc) {
+            role = known.role;
+        }
+    }
+    record_shader(*shader, role);
     return result;
-}
-
-
-// `is_scene` tells whether `context` is the deferred context that records the scene.
-bool is_scene(Context* context)
-{
-    return context == scene_context.load(std::memory_order_relaxed);
 }
 
 
@@ -316,25 +315,19 @@ bool take_pending(ID3D11CommandList* remainder, PendingFrame* entry)
 }
 
 
-// `forget_idle_scene` forgets the scene context after `SCENE_IDLE_FRAME_LIMIT` frames without a
-// g-buffer, as in menus or after the game replaced the context. The next g-buffer bind on any
-// deferred context then finds the scene context again.
-void forget_idle_scene()
-{
-    frame.idle_frame_count = frame.phase < Phase::GBUFFER ? frame.idle_frame_count + 1 : 0;
-    if (frame.idle_frame_count > SCENE_IDLE_FRAME_LIMIT) {
-        scene_context.store(nullptr, std::memory_order_relaxed);
-        frame.idle_frame_count = 0;
-    }
-}
-
-
 // `begin_frame` resets the frame state at the first target bind after a present. It reads the
 // output size and the DLSS history state from the frame that just ended.
 void begin_frame()
 {
     frame.seen_presents = present_count.load(std::memory_order_relaxed);
-    forget_idle_scene();
+
+    // The scene context is forgotten after `SCENE_IDLE_FRAME_LIMIT` frames without a g-buffer, as
+    // in menus or after the game replaced the context. The next g-buffer bind finds it again.
+    frame.idle_frame_count = frame.phase < Phase::GBUFFER ? frame.idle_frame_count + 1 : 0;
+    if (frame.idle_frame_count > SCENE_IDLE_FRAME_LIMIT) {
+        scene_context.store(nullptr, std::memory_order_relaxed);
+        frame.idle_frame_count = 0;
+    }
 
     // The last post-process viewport is taken as the output size, since the final passes draw
     // at that size. Without a previous upscaled frame, DLSS would have no valid history.
@@ -384,7 +377,7 @@ void begin_gbuffer(Context* context, ID3D11Texture2D* motion, const D3D11_TEXTUR
     // A g-buffer bind on another context makes it the scene context. The bound shader role
     // came from the old context and is cleared.
     frame.phase = Phase::GBUFFER;
-    if (!is_scene(context)) {
+    if (context != scene_context.load(std::memory_order_relaxed)) {
         scene_context.store(context, std::memory_order_relaxed);
         frame.role = ShaderRole::NONE;
         core::write_log("Scene context found at 0x%llX.", core::hex(context));
@@ -401,16 +394,16 @@ void begin_gbuffer(Context* context, ID3D11Texture2D* motion, const D3D11_TEXTUR
 }
 
 
-// `check_scene_targets` tells the g-buffer apart from the planar reflections. As in Luma, a bind
+// `start_scene_pass` tells the g-buffer apart from the planar reflections. As in Luma, a bind
 // of two color targets and a depth target is the g-buffer when the second target holds motion
 // vectors (R10G10B10A2, or RGBA16F after RenoDX). Planar reflections bind an RGBA8 second target.
-void check_scene_targets(Context* context, ID3D11RenderTargetView* second_target,
-                         ID3D11DepthStencilView* depth)
+void start_scene_pass(Context* context, ID3D11RenderTargetView* second_target,
+                      ID3D11DepthStencilView* depth)
 {
     ComPtr<ID3D11Resource> resource;
     second_target->GetResource(&resource);
     ComPtr<ID3D11Texture2D> texture;
-    if (resource == nullptr || FAILED(resource.As(&texture))) {
+    if (FAILED(resource.As(&texture))) {
         return;
     }
     D3D11_TEXTURE2D_DESC desc;
@@ -446,7 +439,7 @@ void on_targets_bound(Context* context, UINT count, ID3D11RenderTargetView* cons
                            targets[1] != nullptr;
     bool is_scene_bind = has_two_targets && depth != nullptr;
     if (frame.phase <= Phase::REFLECTION && is_scene_bind) {
-        check_scene_targets(context, targets[1], depth);
+        start_scene_pass(context, targets[1], depth);
     }
 }
 
@@ -476,7 +469,8 @@ void on_set_viewports(Context* context, UINT count, const D3D11_VIEWPORT* viewpo
 {
     original_set_viewports(context, count, viewports);
     bool has_viewport = count > 0 && viewports != nullptr;
-    bool is_post_pass = is_scene(context) && frame.phase == Phase::POST;
+    bool is_scene = context == scene_context.load(std::memory_order_relaxed);
+    bool is_post_pass = is_scene && frame.phase == Phase::POST;
     if (has_viewport && is_post_pass) {
         frame.last_viewport = {
             .width = static_cast<uint32_t>(viewports[0].Width),
@@ -492,7 +486,7 @@ void on_set_shader(Context* context, ID3D11PixelShader* shader,
                    ID3D11ClassInstance* const* instances, UINT instance_count)
 {
     original_set_shader(context, shader, instances, instance_count);
-    if (is_scene(context)) {
+    if (context == scene_context.load(std::memory_order_relaxed)) {
         frame.role = find_role(shader);
     }
 }
@@ -523,7 +517,7 @@ void split_frame(Context* context)
 {
     ComPtr<ID3D11Texture2D> color;
     DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
-    if (frame.depth == nullptr || !find_scene_color(context, &color, &color_format)) {
+    if (!find_scene_color(context, &color, &color_format)) {
         return;
     }
     ID3D11Texture2D* merged = post_process::begin_frame(color.Get(), color_format,
@@ -558,11 +552,18 @@ void split_frame(Context* context)
 }
 
 
-// `on_scene_draw` moves the scene context through the frame phases at its draws, and returns
+// `prepare_draw` moves the scene context through the frame phases at its draws, and returns
 // whether the original draw should run. The first lighting draw ends the g-buffer pass, and
 // the bloom select draw starts the post-processing and splits an upscaled frame.
-bool on_scene_draw(Context* context)
+bool prepare_draw(Context* context)
 {
+    // The four draw hooks below share this function, and only the scene context from its
+    // g-buffer pass on can skip a draw.
+    bool is_scene = context == scene_context.load(std::memory_order_relaxed);
+    if (!is_scene || frame.phase < Phase::GBUFFER) {
+        return true;
+    }
+
     ShaderRole role = frame.role;
     if (frame.phase == Phase::GBUFFER && !frame.has_drawn_gbuffer) {
         frame.has_drawn_gbuffer = true;
@@ -594,24 +595,14 @@ bool on_scene_draw(Context* context)
     if (!frame.has_split) {
         return true;
     }
-    return post_process::on_draw(context, role, original_set_viewports);
-}
-
-
-// `should_draw` tells whether a draw runs. The four draw hooks below share it, and only the
-// scene context from its g-buffer pass on can skip a draw.
-bool should_draw(Context* context)
-{
-    if (!is_scene(context) || frame.phase < Phase::GBUFFER) {
-        return true;
-    }
-    return on_scene_draw(context);
+    bool should_draw = post_process::on_draw(context, role, original_set_viewports);
+    return should_draw;
 }
 
 
 void on_draw_indexed(Context* context, UINT index_count, UINT first_index, INT base_vertex)
 {
-    if (should_draw(context)) {
+    if (prepare_draw(context)) {
         original_draw_indexed(context, index_count, first_index, base_vertex);
     }
 }
@@ -619,7 +610,7 @@ void on_draw_indexed(Context* context, UINT index_count, UINT first_index, INT b
 
 void on_draw(Context* context, UINT vertex_count, UINT first_vertex)
 {
-    if (should_draw(context)) {
+    if (prepare_draw(context)) {
         original_draw(context, vertex_count, first_vertex);
     }
 }
@@ -628,7 +619,7 @@ void on_draw(Context* context, UINT vertex_count, UINT first_vertex)
 void on_draw_indexed_instanced(Context* context, UINT index_count, UINT instance_count,
                                UINT first_index, INT base_vertex, UINT first_instance)
 {
-    if (should_draw(context)) {
+    if (prepare_draw(context)) {
         original_draw_indexed_instanced(context, index_count, instance_count, first_index,
                                         base_vertex, first_instance);
     }
@@ -638,22 +629,10 @@ void on_draw_indexed_instanced(Context* context, UINT index_count, UINT instance
 void on_draw_instanced(Context* context, UINT vertex_count, UINT instance_count,
                        UINT first_vertex, UINT first_instance)
 {
-    if (should_draw(context)) {
+    if (prepare_draw(context)) {
         original_draw_instanced(context, vertex_count, instance_count, first_vertex,
                                 first_instance);
     }
-}
-
-
-// `was_discarded` tells whether the remainder list already mapped `resource` with DISCARD.
-bool was_discarded(ID3D11Resource* resource)
-{
-    for (int index = 0; index < frame.discarded_count; index++) {
-        if (frame.discarded[index] == resource) {
-            return true;
-        }
-    }
-    return false;
 }
 
 
@@ -664,15 +643,24 @@ HRESULT on_map(Context* context, ID3D11Resource* resource, UINT subresource, D3D
                UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped)
 {
     bool is_tracked = type == D3D11_MAP_WRITE_NO_OVERWRITE || type == D3D11_MAP_WRITE_DISCARD;
-    bool is_in_remainder = is_scene(context) && frame.has_split;
-    if (is_tracked && is_in_remainder && !was_discarded(resource)) {
-        type = D3D11_MAP_WRITE_DISCARD;
+    bool is_scene = context == scene_context.load(std::memory_order_relaxed);
+    bool is_in_remainder = is_scene && frame.has_split;
 
-        // Past `DISCARDED_LIMIT` buffers, every map of an untracked buffer becomes a DISCARD.
-        // That stays valid, but the driver allocates new buffer memory more often.
-        if (frame.discarded_count < DISCARDED_LIMIT) {
-            frame.discarded[frame.discarded_count] = resource;
-            frame.discarded_count++;
+    // `frame` is read only on the scene context, which only the render thread uses.
+    if (is_tracked && is_in_remainder) {
+
+        // `discarded` holds the buffers that the remainder list already mapped with DISCARD.
+        std::span<ID3D11Resource* const> discarded(frame.discarded, frame.discarded_count);
+        bool was_discarded = std::ranges::find(discarded, resource) != discarded.end();
+        if (!was_discarded) {
+            type = D3D11_MAP_WRITE_DISCARD;
+
+            // Past `DISCARDED_LIMIT` buffers, every map of an untracked buffer becomes a
+            // DISCARD. That stays valid, but the driver allocates new buffer memory more often.
+            if (frame.discarded_count < DISCARDED_LIMIT) {
+                frame.discarded[frame.discarded_count] = resource;
+                frame.discarded_count++;
+            }
         }
     }
     return original_map(context, resource, subresource, type, flags, mapped);
@@ -685,7 +673,8 @@ HRESULT on_map(Context* context, ID3D11Resource* resource, UINT subresource, D3D
 HRESULT on_finish(Context* context, BOOL restore_state, ID3D11CommandList** list)
 {
     HRESULT result = original_finish(context, restore_state, list);
-    bool has_split_list = is_scene(context) && frame.partial != nullptr;
+    bool is_scene = context == scene_context.load(std::memory_order_relaxed);
+    bool has_split_list = is_scene && frame.partial != nullptr;
     if (FAILED(result) || !has_split_list || list == nullptr) {
         return result;
     }
@@ -732,48 +721,24 @@ bool hook_function(void* target, Function* detour, Function** original)
 }
 
 
-// `hook_deferred_context` hooks the deferred context methods. The hooks patch the function code,
-// so they also cover the deferred contexts that the game creates later.
-bool hook_deferred_context(void** vtable)
-{
-    return hook_function(vtable[PS_SET_SHADER], on_set_shader, &original_set_shader) &&
-           hook_function(vtable[DRAW_INDEXED], on_draw_indexed, &original_draw_indexed) &&
-           hook_function(vtable[DRAW], on_draw, &original_draw) &&
-           hook_function(vtable[DRAW_INDEXED_INSTANCED], on_draw_indexed_instanced,
-                         &original_draw_indexed_instanced) &&
-           hook_function(vtable[DRAW_INSTANCED], on_draw_instanced, &original_draw_instanced) &&
-           hook_function(vtable[MAP], on_map, &original_map) &&
-           hook_function(vtable[OM_SET_RENDER_TARGETS], on_set_targets, &original_set_targets) &&
-           hook_function(vtable[OM_SET_TARGETS_AND_UAVS], on_set_targets_and_uavs,
-                         &original_set_targets_and_uavs) &&
-           hook_function(vtable[RS_SET_VIEWPORTS], on_set_viewports, &original_set_viewports) &&
-           hook_function(vtable[FINISH_COMMAND_LIST], on_finish, &original_finish);
-}
-
-
 // `create_probe_device` creates a device from the system d3d11.dll, loaded by its full path. A
 // d3d11.dll wrapper in the game folder, such as ReShade, would otherwise hand out its own device.
 // The hooks must land in the real functions, because every wrapper calls them in the end.
 bool create_probe_device(ID3D11Device** device, ID3D11DeviceContext** immediate)
 {
+    // Every Windows that runs P5R has a System32 d3d11.dll that exports
+    // `D3D11CreateDevice`, so that the lookups need no checks.
     wchar_t folder[MAX_PATH];
-    UINT length = GetSystemDirectoryW(folder, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) {
-        return false;
-    }
+    GetSystemDirectoryW(folder, MAX_PATH);
     std::wstring path = std::wstring(folder) + L"\\d3d11.dll";
     HMODULE library = LoadLibraryW(path.c_str());
-    if (library == nullptr) {
-        return false;
-    }
     FARPROC address = GetProcAddress(library, "D3D11CreateDevice");
     auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(reinterpret_cast<void*>(address));
-    if (create == nullptr) {
-        return false;
-    }
+
     HRESULT result = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                             D3D11_SDK_VERSION, device, nullptr, immediate);
-    return SUCCEEDED(result) && *device != nullptr && *immediate != nullptr;
+    bool is_created = SUCCEEDED(result);
+    return is_created;
 }
 
 
@@ -789,8 +754,6 @@ void** read_vtable(IUnknown* object)
 
 bool install(uint8_t* present_function)
 {
-    fill_crc_table();
-
     // The probe device and its contexts only give the vtable addresses. The game's device uses
     // the same driver code, and the probe objects are released when `install` returns.
     ComPtr<ID3D11Device> device;
@@ -805,10 +768,27 @@ bool install(uint8_t* present_function)
     void** device_vtable = read_vtable(device.Get());
     void** immediate_vtable = read_vtable(immediate.Get());
     void** deferred_vtable = read_vtable(deferred.Get());
+
+    // The deferred context hooks patch the function code, so they also cover the deferred
+    // contexts that the game creates later.
     bool is_hooked =
         hook_function(device_vtable[CREATE_PIXEL_SHADER], on_create_pixel_shader,
                       &original_create_pixel_shader) &&
-        hook_deferred_context(deferred_vtable) &&
+        hook_function(deferred_vtable[PS_SET_SHADER], on_set_shader, &original_set_shader) &&
+        hook_function(deferred_vtable[DRAW_INDEXED], on_draw_indexed, &original_draw_indexed) &&
+        hook_function(deferred_vtable[DRAW], on_draw, &original_draw) &&
+        hook_function(deferred_vtable[DRAW_INDEXED_INSTANCED], on_draw_indexed_instanced,
+                      &original_draw_indexed_instanced) &&
+        hook_function(deferred_vtable[DRAW_INSTANCED], on_draw_instanced,
+                      &original_draw_instanced) &&
+        hook_function(deferred_vtable[MAP], on_map, &original_map) &&
+        hook_function(deferred_vtable[OM_SET_RENDER_TARGETS], on_set_targets,
+                      &original_set_targets) &&
+        hook_function(deferred_vtable[OM_SET_TARGETS_AND_UAVS], on_set_targets_and_uavs,
+                      &original_set_targets_and_uavs) &&
+        hook_function(deferred_vtable[RS_SET_VIEWPORTS], on_set_viewports,
+                      &original_set_viewports) &&
+        hook_function(deferred_vtable[FINISH_COMMAND_LIST], on_finish, &original_finish) &&
         hook_function(immediate_vtable[EXECUTE_COMMAND_LIST], on_execute, &original_execute) &&
         hook_function(present_function, on_present_frame, &original_present_frame);
     if (!is_hooked) {
@@ -816,8 +796,8 @@ bool install(uint8_t* present_function)
         return false;
     }
 
-    // With shared draw functions, the draw hooks also run for the immediate context, and
-    // `is_scene` filters those calls out.
+    // With shared draw functions, the draw hooks also run for the immediate context, and the
+    // scene context test filters those calls out.
     bool is_shared = deferred_vtable[DRAW_INDEXED] == immediate_vtable[DRAW_INDEXED];
     core::write_log("Direct3D 11 hooked (%s draw functions).",
                     is_shared ? "shared" : "separate deferred");

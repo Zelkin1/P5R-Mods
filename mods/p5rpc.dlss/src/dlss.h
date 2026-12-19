@@ -22,17 +22,6 @@ inline bool operator==(Size left, Size right)
     return left.width == right.width && left.height == right.height;
 }
 
-// The passes of a scene frame, in the order the engine draws them. Code compares phases with
-// `<`, so the order of the values matters.
-enum class Phase {
-    SHADOWS,
-    REFLECTION,
-    GBUFFER,
-    LIGHTING,
-    DEFERRED,
-    POST,
-};
-
 // The game's pixel shaders that the mod recognizes by a hash of their bytecode. They mark the
 // phase changes, or post-process passes that change when DLSS upscales.
 enum class ShaderRole {
@@ -117,9 +106,9 @@ void end_scene();
 
 namespace texture_bias {
 
-// Hooks the engine's sampler setup. Returns false when it cannot be found or hooked; textures
-// then keep their usual sharpness, and DLSS still works.
-bool install();
+// Hooks the engine's sampler setup. When it cannot be found or hooked, the failure is logged, the
+// texture bias is skipped, and DLSS still runs.
+void install();
 
 // Applies the switch for sharper textures.
 void set_enabled(bool is_enabled);
@@ -157,10 +146,6 @@ void upscale(ID3D11DeviceContext* immediate, const dlss::FrameInputs& inputs);
 // Returns true after the compute shaders or DLSS have failed to start. NGX is the NVIDIA
 // runtime for DLSS.
 bool is_unavailable();
-
-// Sets the strength of the RCAS sharpening filter that `upscale` applies to the DLSS output, from
-// 0 (off) to 1 (strongest). Frames without DLSS stay unsharpened. Any thread can call it.
-void set_sharpness(float sharpness);
 
 }
 
